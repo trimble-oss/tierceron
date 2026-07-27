@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"strings"
 
@@ -107,6 +108,13 @@ func main() {
 	var tlsProviderOverrideFunc func() (*tls.Config, error)
 	if localopts.IsLocal() {
 		tlsProviderOverrideFunc = func() (*tls.Config, error) {
+			// Patch http.DefaultClient to enforce FIPS during token unwrap
+			if transport, ok := http.DefaultClient.Transport.(*http.Transport); ok {
+				if transport.TLSClientConfig == nil {
+					transport.TLSClientConfig = &tls.Config{}
+				}
+				transport.TLSClientConfig.MinVersion = tls.VersionTLS12
+			}
 			if tlsProviderFunc == nil {
 				return nil, nil
 			}
@@ -114,6 +122,10 @@ func main() {
 			tlsConfigProvidedConfig, err := tlsProviderFunc()
 			if err != nil {
 				return nil, err
+			}
+			// Enforce FIPS 140-3 settings on returned config
+			if tlsConfigProvidedConfig != nil {
+				tlsConfigProvidedConfig.MinVersion = tls.VersionTLS12
 			}
 			logger.Print("Tls provide local...")
 			tlsConfigProvidedConfig.VerifyPeerCertificate = func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
@@ -129,7 +141,27 @@ func main() {
 			return tlsConfigProvidedConfig, nil
 		}
 	} else {
-		tlsProviderOverrideFunc = tlsProviderFunc
+		// Non-local: wrap the provider to enforce FIPS 140-3 settings
+		tlsProviderOverrideFunc = func() (*tls.Config, error) {
+			// Patch http.DefaultClient to enforce FIPS during token unwrap
+			if transport, ok := http.DefaultClient.Transport.(*http.Transport); ok {
+				if transport.TLSClientConfig == nil {
+					transport.TLSClientConfig = &tls.Config{}
+				}
+				transport.TLSClientConfig.MinVersion = tls.VersionTLS12
+			}
+			if tlsProviderFunc == nil {
+				return nil, nil
+			}
+			cfg, err := tlsProviderFunc()
+			if err != nil {
+				return nil, err
+			}
+			if cfg != nil {
+				cfg.MinVersion = tls.VersionTLS12
+			}
+			return cfg, nil
+		}
 	}
 
 	logger.Print("Starting server...")
