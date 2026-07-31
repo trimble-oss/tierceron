@@ -287,7 +287,6 @@ func (agentconfig *AgentConfigs) RetryingPenseFeatherQueryWithContext(featherCtx
 	if err != nil {
 		return nil, err
 	}
-
 	conn, err := grpc.Dial(*agentconfig.FeatherHostPort, grpc.WithTransportCredentials(creds))
 	if err != nil {
 		return nil, err
@@ -295,16 +294,21 @@ func (agentconfig *AgentConfigs) RetryingPenseFeatherQueryWithContext(featherCtx
 	defer conn.Close()
 	c := cap.NewCapClient(conn)
 
+	var featherErr error
 	retry := 0
 	for retry < maxRetries {
 		result, err := agentconfig.penseFeatherQueryWithClient(featherCtx, pense, c)
 
 		if err != nil || result == nil || *result == "...." {
+			featherErr = err
 			time.Sleep(retrySleep)
 			retry = retry + 1
 		} else {
 			return result, err
 		}
+	}
+	if featherErr != nil && featherCtx.Log != nil {
+		featherCtx.Log.Println("RetryingPenseFeatherQueryWithContext: " + featherErr.Error())
 	}
 	return nil, errors.New("unavailable secrets")
 }
@@ -321,9 +325,9 @@ func (agentconfig *AgentConfigs) penseFeatherQueryWithClient(featherCtx *cap.Fea
 
 	for {
 		// Contact the server and print out its response.
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second*3)
-		defer cancel()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
 		_, err := c.Pense(ctx, &cap.PenseRequest{Pense: "", PenseIndex: ""})
+		cancel()
 		if err != nil {
 			st, ok := status.FromError(err)
 
@@ -344,9 +348,9 @@ func (agentconfig *AgentConfigs) penseFeatherQueryWithClient(featherCtx *cap.Fea
 	}
 
 	for {
-		penseCtx, penseCancel := context.WithTimeout(context.Background(), time.Second*3)
-		defer penseCancel()
+		penseCtx, penseCancel := context.WithTimeout(context.Background(), time.Second*5)
 		r, err = c.Pense(penseCtx, &cap.PenseRequest{Pense: penseCode, PenseIndex: pense})
+		penseCancel()
 		if err != nil {
 			st, ok := status.FromError(err)
 
@@ -512,6 +516,7 @@ func NewAgentConfig(driverConfig *config.DriverConfig,
 			Env:             &trcHatEnv,
 			Drone:           &isDrone,
 		}
+		agentconfig.FeatherContext.Log = driverConfig.CoreConfig.Log
 
 		if !initNewTrcsh {
 			return agentconfig, nil, nil
@@ -676,9 +681,9 @@ func PenseQuery(trcshDriverConfig *TrcshDriverConfig, capPath string, pense stri
 
 	// Contact the server and print out its response.
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*3)
-	defer cancel()
 
 	r, penseErr := c.Pense(ctx, &cap.PenseRequest{Pense: penseCode, PenseIndex: pense})
+	defer cancel()
 	if penseErr != nil {
 		return new(string), errors.Join(errors.New("pense error"), penseErr)
 	}
