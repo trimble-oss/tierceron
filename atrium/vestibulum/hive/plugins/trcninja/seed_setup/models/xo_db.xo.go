@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
-
 	etlcore "github.com/trimble-oss/tierceron/atrium/vestibulum/hive/plugins/trcninja/core"
 )
 
