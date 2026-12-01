@@ -3,16 +3,92 @@ package hcore
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log"
 	"strings"
 	"testing"
 
+	"github.com/townsendmerino/goinfer/chat"
+	"github.com/trimble-oss/tierceron-core/v2/buildopts/plugincoreopts"
 	tccore "github.com/trimble-oss/tierceron-core/v2/core"
 	"github.com/trimble-oss/tierceron-core/v2/identity"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
+
+func TestInitLocalModelSkipsModelConfigurationWithoutGPU(t *testing.T) {
+	oldConfig, oldModel, oldGPUAvailable := configContext, localModel, localGPUAvailable
+	oldHardwired := plugincoreopts.BuildOptions.IsPluginHardwired
+	t.Cleanup(func() {
+		configContext, localModel, localGPUAvailable = oldConfig, oldModel, oldGPUAvailable
+		plugincoreopts.BuildOptions.IsPluginHardwired = oldHardwired
+	})
+	plugincoreopts.BuildOptions.IsPluginHardwired = func() bool { return false }
+	var logs bytes.Buffer
+	settings := map[string]any{"local_model_path": false}
+	configContext = &tccore.ConfigContext{Config: &settings, Log: log.New(&logs, "", 0)}
+	localModel = nil
+	localGPUAvailable = func() (bool, error) { return false, nil }
+	if err := initLocalModel(); err != nil {
+		t.Fatalf("direct-query startup accessed model configuration: %v", err)
+	}
+	if localModel != nil || !strings.Contains(logs.String(), "direct-query mode enabled") {
+		t.Fatalf("model=%v logs=%s", localModel, logs.String())
+	}
+
+	localGPUAvailable = func() (bool, error) { return true, nil }
+	if err := initLocalModel(); err == nil || !strings.Contains(err.Error(), "invalid local_model_path") {
+		t.Fatalf("GPU startup did not follow model configuration path: %v", err)
+	}
+
+	probeErr := errors.New("GPU device access denied")
+	localGPUAvailable = func() (bool, error) { return false, probeErr }
+	if err := initLocalModel(); !errors.Is(err, probeErr) {
+		t.Fatalf("GPU probe failure was hidden: %v", err)
+	}
+}
+
+func TestInitLocalModelHardwiredBypassesGPUDetection(t *testing.T) {
+	oldConfig, oldModel, oldGPUAvailable := configContext, localModel, localGPUAvailable
+	oldHardwired := plugincoreopts.BuildOptions.IsPluginHardwired
+	t.Cleanup(func() {
+		configContext, localModel, localGPUAvailable = oldConfig, oldModel, oldGPUAvailable
+		plugincoreopts.BuildOptions.IsPluginHardwired = oldHardwired
+	})
+	plugincoreopts.BuildOptions.IsPluginHardwired = func() bool { return true }
+	localGPUAvailable = func() (bool, error) {
+		t.Fatal("hardwired startup attempted GPU detection")
+		return false, nil
+	}
+	settings := map[string]any{"local_model_path": false}
+	configContext = &tccore.ConfigContext{Config: &settings, Log: log.New(&bytes.Buffer{}, "", 0)}
+	localModel = nil
+	if err := initLocalModel(); err == nil || !strings.Contains(err.Error(), "invalid local_model_path") {
+		t.Fatalf("hardwired startup did not follow model configuration path: %v", err)
+	}
+}
+
+func TestNaturalLanguageWithoutModelSkipsPromptFramework(t *testing.T) {
+	oldModel, oldBuilder, oldResolver := localModel, localModelRoutePromptBuilder, localModelRoutePromptResolver
+	t.Cleanup(func() {
+		localModel, localModelRoutePromptBuilder, localModelRoutePromptResolver = oldModel, oldBuilder, oldResolver
+	})
+	localModel = nil
+	localModelRoutePromptResolver = nil
+	localModelRoutePromptBuilder = func(string) []chat.Turn {
+		t.Fatal("direct-query mode attempted model prompt construction")
+		return nil
+	}
+	_, err := RouteLocalModelPrompt("inspect the pipeline")
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "use direct queries") {
+		t.Fatalf("unexpected natural-language rejection: %v", err)
+	}
+	localModelRoutePromptResolver = func(string) (string, bool) { return "direct result", true }
+	if result, err := RouteLocalModelPrompt("explicit logging directive"); err != nil || result != "direct result" {
+		t.Fatalf("deterministic routing unavailable: result=%q error=%v", result, err)
+	}
+}
 
 func TestDefaultRouterTrainingFailsClosedWithoutTargetContracts(t *testing.T) {
 	router := NewRouter(nil, nil)
