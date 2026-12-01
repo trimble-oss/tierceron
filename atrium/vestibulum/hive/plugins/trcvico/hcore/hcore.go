@@ -62,6 +62,7 @@ var (
 	localModelRouteExecutor       func(context.Context, *LocalModelRouteExecution) (string, error)
 	chatPromptExecutor            func(context.Context, string, string) (string, error)
 	localModelReadyHook           = func(*tccore.ConfigContext) error { return defaultRouter.Train() }
+	localGPUAvailable             = func() (bool, error) { return false, nil }
 )
 
 const (
@@ -1276,6 +1277,9 @@ func (s *diagnosticsServiceServer) RunDiagnostics(ctx context.Context, req *ttsd
 		if configContext != nil {
 			configContext.Log.Printf("vico RunDiagnostics failed: %s\n", tccore.SanitizeForLogging(err.Error()))
 		}
+		if status.Code(err) == codes.FailedPrecondition {
+			return nil, err
+		}
 		send_err(err)
 		return nil, status.Error(codes.Unavailable, "vico local model unavailable")
 	}
@@ -1294,6 +1298,17 @@ func initLocalModel() error {
 	closeLocalModel()
 	if configContext == nil || configContext.Config == nil {
 		return errors.New("missing config context")
+	}
+
+	if !plugincoreopts.BuildOptions.IsPluginHardwired() {
+		available, err := localGPUAvailable()
+		if err != nil {
+			return fmt.Errorf("check Vico GPU availability: %w", err)
+		}
+		if !available {
+			configContext.Log.Println("vico has no accessible CUDA GPU; direct-query mode enabled, model loading and natural-language processing disabled")
+			return nil
+		}
 	}
 
 	modelPath := ""
@@ -1654,6 +1669,9 @@ func queryLocalModelForRouting(prompt string) (string, error) {
 			return routingResults, nil
 		}
 	}
+	if localModel == nil {
+		return "", status.Error(codes.FailedPrecondition, "vico natural-language processing is unavailable; use direct queries")
+	}
 	rawResponse, err := queryLocalModelWithTurns(localModelRoutePromptBuilder(prompt))
 	if err != nil {
 		return "", err
@@ -1718,6 +1736,9 @@ func chatReceiver(chatReceiverChan chan *tccore.ChatMsg) {
 			if err != nil {
 				configContext.Log.Printf("vico local model request failed: %s\n", tccore.SanitizeForLogging(err.Error()))
 				response = "Vico local model unavailable."
+				if status.Code(err) == codes.FailedPrecondition {
+					response = status.Convert(err).Message()
+				}
 			} else if localModelRouteTranslator != nil {
 				messageID := fmt.Sprintf("vico:%d", time.Now().UnixNano())
 				if event.RoutingId != nil && strings.TrimSpace(*event.RoutingId) != "" {
@@ -1764,15 +1785,16 @@ func start(pluginName string) {
 
 	if err := initLocalModel(); err != nil {
 		configContext.Log.Printf("vico local model startup failed: %s\n", tccore.SanitizeForLogging(err.Error()))
-		// send_err(err)
-	} else if localModel != nil {
+		return
+	}
+	if localModel != nil {
 		if err := localModelReadyHook(configContext); err != nil {
 			configContext.Log.Printf("vico local model ready hook failed: %s\n", tccore.SanitizeForLogging(err.Error()))
 			return
 		}
 		configContext.Log.Printf("vico local model loaded successfully: gpu=%t backend=%s\n", localModel.model.EffectiveBackend() != "cpu", localModel.model.BackendReport())
-		*configContext.CmdSenderChan <- tccore.KernelCmd{PluginName: pluginName, Command: tccore.PLUGIN_EVENT_START}
 	}
+	*configContext.CmdSenderChan <- tccore.KernelCmd{PluginName: pluginName, Command: tccore.PLUGIN_EVENT_START}
 }
 
 func stop(pluginName string) {
