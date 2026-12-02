@@ -5,7 +5,7 @@ replace github.com/trimble-oss/tierceron-core/v2 => ../../../../../../tierceron-
 go 1.27.4
 
 require (
-	github.com/trimble-oss/tierceron-core/v2 v2.13.0
+	github.com/trimble-oss/tierceron-core/v2 v2.13.1
 	golang.org/x/exp v0.0.0-20260410095643-746e56fc9e2f
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260817212433-ac3dfec99bb1
 	google.golang.org/grpc v1.85.0
