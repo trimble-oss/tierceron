@@ -536,6 +536,9 @@ func (v *Vault) CreateTokenFromFile(filename string) (string, error) {
 	yamlErr := yaml.Unmarshal(tokenfile, &tokenRole)
 	if yamlErr == nil {
 		if tokenRole.RoleName != "" {
+			if memonly.IsMemonly() {
+				return v.createLockedClientToken(&token, tokenRole.RoleName)
+			}
 			response, err := v.client.Auth().Token().CreateWithRole(&token, tokenRole.RoleName)
 			if err != nil {
 				return "", err
@@ -544,6 +547,9 @@ func (v *Vault) CreateTokenFromFile(filename string) (string, error) {
 		}
 	}
 
+	if memonly.IsMemonly() {
+		return v.createLockedClientToken(&token, "")
+	}
 	response, err := v.client.Auth().Token().Create(&token)
 	if err != nil {
 		return "", err
@@ -593,6 +599,9 @@ func (v *Vault) CreateTokenFromMap(data map[string]any) (string, error) {
 		token.Renewable = &renewable
 	}
 
+	if memonly.IsMemonly() {
+		return v.createLockedClientToken(token, "")
+	}
 	response, err := v.client.Auth().Token().Create(token)
 	if err != nil {
 		return "", err
@@ -628,9 +637,7 @@ func (v *Vault) GetStatus() (map[string]any, error) {
 // JWTLogin authenticates to Vault using a JWT token (from OIDC) and returns a client token
 func (v *Vault) JWTLogin(jwt string, role string) (*string, error) {
 	if memonly.IsMemonly() {
-		if err := protectMemory(nil, &jwt); err != nil {
-			return nil, err
-		}
+		return v.lockedJWTLogin(jwt, role)
 	}
 	r := v.client.NewRequest("POST", fmt.Sprintf("/v1/auth/jwt/login"))
 
@@ -659,11 +666,6 @@ func (v *Vault) JWTLogin(jwt string, role string) (*string, error) {
 
 	if authData, ok := jsonData["auth"].(map[string]any); ok {
 		if token, ok := authData["client_token"].(string); ok {
-			if memonly.IsMemonly() {
-				if err := protectMemory(nil, &token); err != nil {
-					return nil, err
-				}
-			}
 			return &token, nil
 		}
 		return nil, fmt.Errorf("error parsing response for key 'auth.client_token'")

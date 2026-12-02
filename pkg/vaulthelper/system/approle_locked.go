@@ -9,6 +9,7 @@ import (
 	"sync"
 	"unsafe"
 
+	"github.com/hashicorp/vault/api"
 	"github.com/trimble-oss/tierceron-core/v2/buildopts/memprotectopts"
 	"github.com/trimble-oss/tierceron/pkg/vaulthelper/internal/lockedjson"
 )
@@ -23,11 +24,50 @@ func (v *Vault) lockedAppRoleLogin(roleID, secretID string) (*string, error) {
 		}
 	}
 
-	body, allocation, err := lockedAppRoleBody(roleID, secretID)
+	return v.lockedLogin("/v1/auth/approle/login", `{"role_id":`, `,"secret_id":`, roleID, secretID)
+}
+
+func (v *Vault) lockedJWTLogin(jwt, role string) (*string, error) {
+	if v.client.OutputCurlString() {
+		return nil, errors.New("cannot print a memonly JWT login request")
+	}
+	if err := protectMemory(nil, &jwt); err != nil {
+		return nil, err
+	}
+	return v.lockedLogin("/v1/auth/jwt/login", `{"jwt":`, `,"role":`, jwt, role)
+}
+
+func (v *Vault) createLockedClientToken(token *api.TokenCreateRequest, role string) (string, error) {
+	if v.client.OutputCurlString() {
+		return "", errors.New("cannot print a memonly token creation request")
+	}
+	path := "/v1/auth/token/create"
+	if role != "" {
+		path += "/" + role
+	}
+	request := v.client.NewRequest("POST", path)
+	if err := request.SetJSONBody(token); err != nil {
+		return "", err
+	}
+	response, err := v.client.RawRequest(request)
+	if response != nil && response.Body != nil {
+		defer response.Body.Close()
+	}
+	if err != nil {
+		return "", err
+	}
+	if response == nil || response.Body == nil {
+		return "", errors.New("missing token creation response body")
+	}
+	return readLockedCredential(response.Body, "auth", "client_token")
+}
+
+func (v *Vault) lockedLogin(path, prefix, middle, first, second string) (*string, error) {
+	body, allocation, err := lockedLoginBody(prefix, middle, first, second)
 	if err != nil {
 		return nil, err
 	}
-	r := v.client.NewRequest("POST", "/v1/auth/approle/login")
+	r := v.client.NewRequest("POST", path)
 	// BodyBytes would cause Vault to regenerate the JSON body on redirects.
 	reader := &lockedRequestReader{reader: bytes.NewReader(body)}
 	r.Body = reader
@@ -44,7 +84,7 @@ func (v *Vault) lockedAppRoleLogin(roleID, secretID string) (*string, error) {
 		return nil, errors.Join(err, freeErr)
 	}
 	if response == nil || response.Body == nil {
-		return nil, errors.New("missing AppRole response body")
+		return nil, errors.New("missing Vault login response body")
 	}
 	return readLockedAppRoleToken(response.Body)
 }
@@ -83,20 +123,20 @@ func (r *lockedRequestReader) Len() int {
 	return int(r.reader.Size())
 }
 
-func lockedAppRoleBody(roleID, secretID string) (body, allocation []byte, err error) {
-	const prefix, middle, suffix = `{"role_id":`, `,"secret_id":`, `}`
-	const overhead = len(prefix) + len(middle) + len(suffix) + 4
-	const maxCredentialBytes = (int(^uint(0)>>1) - overhead) / 6
-	if len(roleID) > maxCredentialBytes || len(secretID) > maxCredentialBytes-len(roleID) {
-		return nil, nil, errors.New("AppRole request is too large")
+func lockedLoginBody(prefix, middle, first, second string) (body, allocation []byte, err error) {
+	const suffix = `}`
+	overhead := len(prefix) + len(middle) + len(suffix) + 4
+	maxCredentialBytes := (int(^uint(0)>>1) - overhead) / 6
+	if len(first) > maxCredentialBytes || len(second) > maxCredentialBytes-len(first) {
+		return nil, nil, errors.New("Vault login request is too large")
 	}
-	allocation, err = memprotectopts.LockedAlloc(overhead + 6*(len(roleID)+len(secretID)))
+	allocation, err = memprotectopts.LockedAlloc(overhead + 6*(len(first)+len(second)))
 	if err != nil {
-		return nil, nil, fmt.Errorf("allocate locked AppRole request: %w", err)
+		return nil, nil, fmt.Errorf("allocate locked Vault login request: %w", err)
 	}
-	body, err = appendAppRoleQuote(append(allocation[:0], prefix...), roleID)
+	body, err = appendAppRoleQuote(append(allocation[:0], prefix...), first)
 	if err == nil {
-		body, err = appendAppRoleQuote(append(body, middle...), secretID)
+		body, err = appendAppRoleQuote(append(body, middle...), second)
 	}
 	if err != nil {
 		return nil, nil, errors.Join(err, memprotectopts.LockedFree(allocation))
@@ -108,21 +148,28 @@ func appendAppRoleQuote(dst []byte, value string) ([]byte, error) {
 	// Pass a view rather than a string-to-byte conversion.
 	b, err := jsontext.AppendQuote(dst, unsafe.Slice(unsafe.StringData(value), len(value)))
 	if err != nil {
-		return nil, errors.New("invalid UTF-8 in AppRole credentials")
+		return nil, errors.New("invalid UTF-8 in Vault login credentials")
 	}
 	return b, nil
 }
 
 func readLockedAppRoleToken(r io.Reader) (*string, error) {
-	decoded, err := lockedjson.ReadString(r, "auth", "client_token")
+	token, err := readLockedCredential(r, "auth", "client_token")
 	if err != nil {
-		return nil, fmt.Errorf("read AppRole token: %w", err)
-	}
-
-	// The separate token allocation lives until process-wide memory cleanup.
-	token := unsafe.String(unsafe.SliceData(decoded), len(decoded))
-	if err := protectMemory(nil, &token); err != nil {
-		return nil, errors.Join(err, memprotectopts.LockedFree(decoded))
+		return nil, fmt.Errorf("read Vault login token: %w", err)
 	}
 	return &token, nil
+}
+
+func readLockedCredential(r io.Reader, path ...string) (string, error) {
+	decoded, err := lockedjson.ReadString(r, path...)
+	if err != nil {
+		return "", err
+	}
+	// The allocation lives until process-wide memory cleanup.
+	token := unsafe.String(unsafe.SliceData(decoded), len(decoded))
+	if err := protectMemory(nil, &token); err != nil {
+		return "", errors.Join(err, memprotectopts.LockedFree(decoded))
+	}
+	return token, nil
 }
