@@ -3,7 +3,7 @@ module github.com/trimble-oss/tierceron/atrium/vestibulum/hive/plugins/trcdescar
 go 1.27.4
 
 require (
-	github.com/trimble-oss/tierceron-core/v2 v2.12.12
+	github.com/trimble-oss/tierceron-core/v2 v2.13.0
 	gopkg.in/yaml.v2 v2.4.0
 )
 

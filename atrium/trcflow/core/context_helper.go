@@ -380,6 +380,9 @@ func (tfmContext *TrcFlowMachineContext) vaultPersistPushRemoteChanges(
 				}
 			}
 
+			if tfContext.skipVaultWrites {
+				continue
+			}
 			indexPath, indexPathErr := getIndexedPathExt(tfmContext.TierceronEngine, rowDataMap, indexColumnNames, tfContext.FlowHeader.SourceAlias, tfContext.FlowHeader.TableName(), func(engine any, query map[string]any) (string, []string, [][]any, error) {
 				return trcdb.Query(engine.(*trcengine.TierceronEngine), query["TrcQuery"].(string), tfContext.QueryLock)
 			})
@@ -493,6 +496,14 @@ func (tfmContext *TrcFlowMachineContext) vaultPersistPushRemoteChanges(
 		}
 		for i, column := range changedTableColumns {
 			rowDataMap[column] = changedTableRowData[0][i]
+		}
+		if tfContext.skipVaultWrites {
+			if mysqlPushEnabled && flowPushRemote != nil {
+				if pushError := flowPushRemote(tfContext, rowDataMap); pushError != nil {
+					eUtils.LogErrorObject(tfmContext.DriverConfig.CoreConfig, pushError, false)
+				}
+			}
+			continue
 		}
 		// Convert matrix/slice to table map
 		// Columns are keys, values in tenantData
