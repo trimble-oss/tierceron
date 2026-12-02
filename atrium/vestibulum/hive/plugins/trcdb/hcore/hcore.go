@@ -418,7 +418,11 @@ func ProcessTrcdb(trcdbExchange *core.TrcdbExchange) {
 		}
 		query := make(map[string]any)
 		query["TrcQuery"] = trcdbExchange.Query
-		processedExchange, success := tfmContext.CallDBQueryN(trcdbExchange, query, nil, false, trcdbExchange.Operation, nil, "")
+		var notifications []flowcore.FlowNameType
+		if trcdbExchange.Operation == "INSERT" || trcdbExchange.Operation == "UPDATE" || trcdbExchange.Operation == "DELETE" {
+			notifications = []flowcore.FlowNameType{flowcore.FlowNameType(trcdbExchange.Flows[0])}
+		}
+		processedExchange, success := tfmContext.CallDBQueryN(trcdbExchange, query, nil, false, trcdbExchange.Operation, notifications, "")
 		if processedExchange != nil {
 			trcdbExchange.Response = processedExchange.Response
 		} else {

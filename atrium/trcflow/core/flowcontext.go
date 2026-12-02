@@ -62,6 +62,7 @@ type TrcFlowContext struct {
 	FlowChatMsgReceiverChan *chan *tccore.ChatMsg // Channel for receiving flow messages
 	pullOnceMu              sync.Mutex            // Mutual exclusion between sync and async pull paths
 	persistenceMu           sync.Mutex            // Serializes background and explicit persistence
+	skipVaultWrites         bool
 	Logger                  *log.Logger
 }
 
@@ -69,6 +70,12 @@ var _ flowcore.FlowContext = (*TrcFlowContext)(nil)
 
 func (tfContext *TrcFlowContext) IsBackingStoreReadOnly() bool {
 	return tfContext.ReadOnly
+}
+
+func (tfContext *TrcFlowContext) DisableBackingStoreWrites() {
+	tfContext.persistenceMu.Lock()
+	defer tfContext.persistenceMu.Unlock()
+	tfContext.skipVaultWrites = true
 }
 
 func (tfContext *TrcFlowContext) IsInit() bool {

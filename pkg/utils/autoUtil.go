@@ -116,20 +116,7 @@ func IsRegionSupported(driverConfig *config.DriverConfig, region string) bool {
 		return true
 	}
 
-	switch region {
-	case "US", "dev":
-		if plugincoreopts.BuildOptions.IsPluginHardwired() {
-			region = "west"
-		} else {
-			region = "east"
-		}
-	case "qa":
-		if plugincoreopts.BuildOptions.IsPluginHardwired() {
-			region = "east"
-		} else {
-			region = "west"
-		}
-	}
+	region = plugincoreopts.ResolveRegionAlias(region)
 
 	if len(driverConfig.CoreConfig.Regions) == 0 && strings.HasSuffix(region, coreopts.BuildOptions.GetDefaultRegion()) {
 		driverConfig.CoreConfig.Log.Printf("No regions specified in config, using default region: %s", region)

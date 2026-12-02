@@ -45,7 +45,14 @@ func CommonMain(envPtr *string,
 	argLines []string,
 	trcshDriverConfig *capauth.TrcshDriverConfig,
 	mainPluginHandler ...*hive.PluginHandler,
-) error {
+) (resultErr error) {
+	endOperation := memprotectopts.BeginProtectedOperation()
+	defer func() {
+		if err := endOperation(); err != nil {
+			resultErr = errors.Join(resultErr, err)
+		}
+	}()
+
 	var flagEnvPtr *string
 	var tokenPtr *string
 	var addrPtr *string
@@ -567,10 +574,8 @@ func CommonMain(envPtr *string,
 		}
 	}
 	defer func() {
-		// Plugin configuration is re-read every deploy; release its locked
-		// values so repeated deploys do not accumulate locked memory. Values
-		// shared with the retained DeploymentConfig and cached token pointers
-		// are kept.
+		// Reclamation waits until all deployments finish. Keep retained
+		// DeploymentConfig values and cached token pointers.
 		shared := []map[string]any{}
 		if trcshDriverConfigBase.DriverConfig.DeploymentConfig != nil {
 			shared = append(shared, *trcshDriverConfigBase.DriverConfig.DeploymentConfig)

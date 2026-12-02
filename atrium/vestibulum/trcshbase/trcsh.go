@@ -24,6 +24,7 @@ import (
 	cmap "github.com/orcaman/concurrent-map/v2"
 	"github.com/trimble-oss/tierceron-core/v2/buildopts/kernelopts"
 	"github.com/trimble-oss/tierceron-core/v2/buildopts/memonly"
+	corememprotectopts "github.com/trimble-oss/tierceron-core/v2/buildopts/memprotectopts"
 	"github.com/trimble-oss/tierceron-core/v2/buildopts/plugincoreopts"
 	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig"
 	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig/cache"
@@ -1647,6 +1648,18 @@ func ProcessDeploy(featherCtx *cap.FeatherContext,
 	projectService string,
 	dronePtr *bool,
 ) {
+	endOperation := corememprotectopts.BeginProtectedOperation()
+	finishOperation := func() {
+		if endOperation == nil {
+			return
+		}
+		if err := endOperation(); err != nil {
+			trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf("Deployment memory release incomplete: %v\n", err)
+		}
+		endOperation = nil
+	}
+	defer finishOperation()
+
 	// Extract deployment name from config
 	var deployment string
 	if trcshDriverConfig.DriverConfig.DeploymentConfig != nil {
@@ -1921,6 +1934,8 @@ func ProcessDeploy(featherCtx *cap.FeatherContext,
 
 collaboratorReRun:
 	if featherCtx != nil && content == nil && trcshDriverConfig.DriverConfig.DeploymentConfig != nil && (*trcshDriverConfig.DriverConfig.DeploymentConfig)["trctype"] != nil && (*trcshDriverConfig.DriverConfig.DeploymentConfig)["trctype"].(string) == "trcshservice" {
+		finishOperation()
+
 		// Start with a clean cache always.
 		if trcshDriverConfig.DriverConfig != nil && trcshDriverConfig.DriverConfig.MemFs != nil {
 			trcshDriverConfig.DriverConfig.MemFs.ClearCache(".")
@@ -1935,6 +1950,7 @@ collaboratorReRun:
 			}
 		}
 
+		endOperation = corememprotectopts.BeginProtectedOperation()
 		content, err = deployutil.LoadPluginDeploymentScript(trcshDriverConfig, gTrcshConfig, pwd)
 		if err != nil {
 			deploymentName := "<unknown>"
@@ -1957,12 +1973,16 @@ collaboratorReRun:
 			} else {
 				trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf("Failure to load deployment: <unknown>\n")
 			}
+			finishOperation()
 			time.Sleep(time.Minute)
 			content = nil
 			goto collaboratorReRun
 		}
 	}
 
+	if endOperation == nil {
+		endOperation = corememprotectopts.BeginProtectedOperation()
+	}
 	deployArgLines := strings.Split(string(content), "\n")
 	configCount := strings.Count(string(content), "trcconfig") // Uses this to close result channel on last run.
 	argsOrig := os.Args
@@ -2097,6 +2117,7 @@ collaboratorReRun:
 	}
 	if *dronePtr && !gTrcshConfig.IsShellRunner {
 		closeCleanupMessaging(trcshDriverConfig)
+		finishOperation()
 		sawCompletionRun := atomic.LoadInt64(&featherCtx.RunState) == cap.RUNNING
 		for {
 			state := atomic.LoadInt64(&featherCtx.RunState)

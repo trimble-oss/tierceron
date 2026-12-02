@@ -997,7 +997,7 @@ func (tfmContext *TrcFlowMachineContext) CallDBQueryN(trcdbExchange *tccore.Trcd
 		if err != nil {
 			tfmContext.Log("query error", err)
 		}
-		if success && len(matrix) > 0 {
+		if success {
 
 			// If triggers are ever fixed, this can be removed.
 			if changeIDValue, changeIDValueOk := queryMap["TrcChangeId"].(string); changeIDValueOk {
