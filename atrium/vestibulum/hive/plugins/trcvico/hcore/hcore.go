@@ -890,6 +890,22 @@ func proxyRequestSupported(targetPlugins []string, supportedPlugins map[string]s
 }
 
 // EnqueueProxyRequest queues an SDK-neutral serialized request and waits for its response.
+func ConnectedProxyPods(ctx context.Context, targetPlugins []string) []string {
+	proxyRequests.mu.Lock()
+	defer proxyRequests.mu.Unlock()
+	region := trcshtalkcommon.TargetRegion(ctx)
+	var pods []string
+	for _, host := range proxyRequests.hosts {
+		if host.activePolls == 0 && time.Since(host.lastSeen) > 2*hubClientRequestTimeout ||
+			region != "" && host.region != region || !proxyRequestSupported(targetPlugins, host.supportedPlugins) {
+			continue
+		}
+		pods = append(pods, host.podID)
+	}
+	sort.Strings(pods)
+	return pods
+}
+
 func EnqueueProxyRequest(ctx context.Context, messageID string, targetPlugins []string, serializedRequest string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err

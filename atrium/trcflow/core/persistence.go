@@ -36,7 +36,7 @@ func (tfmContext *TrcFlowMachineContext) WithFlowPersistence(flowName flowcore.F
 		tfmContext.TierceronEngine.Database == nil {
 		return fmt.Errorf("flow persistence is not initialized for %s", flowName)
 	}
-	if flow.ReadOnly && writeRemote {
+	if (flow.ReadOnly || flow.skipVaultWrites) && writeRemote {
 		return fmt.Errorf("remote persistence is read-only for %s", flowName)
 	}
 	modifier := *flow.GoMod
@@ -76,7 +76,7 @@ func (context *flowPersistenceContext) ReadRecord(path string) (map[string]any, 
 }
 
 func (context *flowPersistenceContext) WriteRecord(path string, data map[string]any) error {
-	if !context.writeRemote || context.flow.ReadOnly {
+	if !context.writeRemote || context.flow.ReadOnly || context.flow.skipVaultWrites {
 		return fmt.Errorf("remote persistence is read-only")
 	}
 	if path == "" {

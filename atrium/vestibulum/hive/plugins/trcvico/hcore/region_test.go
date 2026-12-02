@@ -7,6 +7,7 @@ import (
 	"time"
 
 	tccore "github.com/trimble-oss/tierceron-core/v2/core"
+	"github.com/trimble-oss/tierceron-core/v2/core/pluginsync"
 	trcshtalkcommon "github.com/trimble-oss/tierceron/atrium/vestibulum/hive/plugins/trcshtalk/ttcore/common"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -33,6 +34,45 @@ func TestRegionalLocalDispatchDoesNotSubstituteWrongRegion(t *testing.T) {
 	t.Cleanup(func() { configContext = previous })
 	if localDiagnosticHandler(trcshtalkcommon.WithTargetRegion(context.Background(), "west"), []string{"rainier"}) != nil {
 		t.Fatal("wrong-region local plugin was eligible")
+	}
+}
+
+func TestRegionalLocalDispatchHonorsDeploymentDefaultRegion(t *testing.T) {
+	previousConfig, previousNormalizer := configContext, localRegionNormalizer
+	t.Cleanup(func() {
+		configContext, localRegionNormalizer = previousConfig, previousNormalizer
+		trcshtalkcommon.SetLocalDiagnosticHandler(nil)
+	})
+	const target = "regional-local-test"
+	pluginsync.CreatePluginReadyChannel(target)
+	trcshtalkcommon.SetLocalDiagnosticHandler(func(context.Context, string, string) (string, error) {
+		return "local result", nil
+	})
+	SetLocalRegionNormalizer(func(region string) string {
+		region = trcshtalkcommon.NormalizeRegion(region)
+		if region == "" {
+			return "west"
+		}
+		return region
+	})
+	for _, entry := range []struct {
+		pod, query string
+		eligible   bool
+	}{
+		{"", "west", true},
+		{" ", "west", true},
+		{"", "east", false},
+		{" ", "east", false},
+		{"east", "west", false},
+		{"west", "east", false},
+		{"east", "east", true},
+		{"west", "west", true},
+	} {
+		configContext = &tccore.ConfigContext{Region: entry.pod}
+		handler := localDiagnosticHandler(trcshtalkcommon.WithTargetRegion(context.Background(), entry.query), []string{target})
+		if (handler != nil) != entry.eligible {
+			t.Fatalf("pod region=%q query region=%q eligible=%t", entry.pod, entry.query, handler != nil)
+		}
 	}
 }
 
