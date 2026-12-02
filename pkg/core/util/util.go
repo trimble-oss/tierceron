@@ -175,10 +175,10 @@ func GetJSONFromClientByPost(config *coreconfig.CoreConfig, httpClient *http.Cli
 				if _, extracted := lockedTokens[key]; extracted {
 					continue
 				}
-				// Escaped value fell through to the decoder; relocate it and
-				// erase the exclusively owned decode residue.
+				// Protect any value not handled by locked extraction. Its
+				// decoded source may already be shared and cannot be erased.
 				if token, ok := jsonData[key].(string); ok {
-					if err := memprotectopts.MemProtectMove(nil, &token); err != nil {
+					if err := memprotectopts.MemProtect(nil, &token); err != nil {
 						return nil, response.StatusCode, err
 					}
 					jsonData[key] = token
@@ -348,7 +348,7 @@ func GetPluginToolConfig(driverConfig *config.DriverConfig, mod *helperkv.Modifi
 	for k, v := range pluginToolConfig {
 		if _, okStr := v.(string); okStr {
 			v2 := strings.Clone(v.(string))
-			// The clone is exclusively owned; move erases it after relocation.
+			// Keep the protected configuration independent of the source.
 			if err := memprotectopts.MemProtectMove(nil, &v2); err != nil {
 				return nil, err
 			}

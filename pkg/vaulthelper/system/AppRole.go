@@ -2,6 +2,7 @@ package system
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/hashicorp/vault/api"
@@ -144,6 +145,12 @@ func (v *Vault) GetSecretID(roleName string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if memonly.IsMemonly() {
+		if response == nil || response.Body == nil {
+			return "", errors.New("missing AppRole secret ID response body")
+		}
+		return readLockedCredential(response.Body, "data", "secret_id")
+	}
 
 	var jsonData map[string]any
 	if err = response.DecodeJSON(&jsonData); err != nil {
@@ -152,11 +159,6 @@ func (v *Vault) GetSecretID(roleName string) (string, error) {
 
 	if raw, ok := jsonData["data"].(map[string]any); ok {
 		if secretID, ok := raw["secret_id"].(string); ok {
-			if memonly.IsMemonly() {
-				if err := protectMemory(nil, &secretID); err != nil {
-					return "", err
-				}
-			}
 			return secretID, nil
 		}
 		return "", fmt.Errorf("error parsing response for key 'data.secret_id'")
