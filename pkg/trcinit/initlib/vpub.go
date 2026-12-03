@@ -2,19 +2,34 @@ package initlib
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 
 	flowcore "github.com/trimble-oss/tierceron-core/v2/flow"
 
+	"github.com/trimble-oss/tierceron-core/v2/buildopts/kernelopts"
 	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig"
 	"github.com/trimble-oss/tierceron/buildopts/coreopts"
 	eUtils "github.com/trimble-oss/tierceron/pkg/utils"
 	helperkv "github.com/trimble-oss/tierceron/pkg/vaulthelper/kv"
 )
 
+// followTemplateSymlinks reports whether template traversal resolves symlinks.
+// The trcshz kernel runs against restricted or in-memory filesystems where
+// resolving symlinks is unsupported, so it retains the legacy traversal there.
+func followTemplateSymlinks() bool {
+	return kernelopts.BuildOptions == nil || kernelopts.BuildOptions.IsKernelZ == nil || !kernelopts.BuildOptions.IsKernelZ()
+}
+
 func UploadTemplateDirectory(tfmContext flowcore.FlowMachineContext, config *coreconfig.CoreConfig, mod *helperkv.Modifier, dirName string, templateFilter *string) ([]string, error) {
+	active := make(map[string]bool)
+	if followTemplateSymlinks() {
+		if _, err := enterTemplateDirectory(dirName, active); err != nil {
+			return nil, err
+		}
+	}
 	dirs, err := os.ReadDir(dirName)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "Read directory couldn't be completed.")
@@ -23,15 +38,19 @@ func UploadTemplateDirectory(tfmContext flowcore.FlowMachineContext, config *cor
 
 	// Parse each subdirectory as a service name
 	for _, subDir := range dirs {
-		if subDir.IsDir() {
-			pathName := dirName + "/" + subDir.Name()
-
-			if templateFilter == nil || len(*templateFilter) == 0 || strings.HasPrefix(*templateFilter, subDir.Name()) {
-				warn, err := UploadTemplates(tfmContext, config, mod, pathName, templateFilter)
-				if err != nil || len(warn) > 0 {
-					fmt.Fprintf(os.Stderr, "Upload templates couldn't be completed. %v", err)
-					return warn, err
-				}
+		if templateFilter != nil && len(*templateFilter) != 0 && !strings.HasPrefix(*templateFilter, subDir.Name()) {
+			continue
+		}
+		pathName := dirName + "/" + subDir.Name()
+		isDir, err := templateEntryIsDir(pathName, subDir)
+		if err != nil {
+			return nil, err
+		}
+		if isDir {
+			warn, err := uploadTemplates(tfmContext, config, mod, pathName, templateFilter, active)
+			if err != nil || len(warn) > 0 {
+				fmt.Fprintf(os.Stderr, "Upload templates couldn't be completed. %v", err)
+				return warn, err
 			}
 		}
 	}
@@ -39,6 +58,45 @@ func UploadTemplateDirectory(tfmContext flowcore.FlowMachineContext, config *cor
 }
 
 func UploadTemplates(tfmContext flowcore.FlowMachineContext, config *coreconfig.CoreConfig, mod *helperkv.Modifier, dirName string, templateFilter *string) ([]string, error) {
+	return uploadTemplates(tfmContext, config, mod, dirName, templateFilter, make(map[string]bool))
+}
+
+func templateEntryIsDir(path string, entry fs.DirEntry) (bool, error) {
+	if entry.Type()&os.ModeSymlink == 0 || !followTemplateSymlinks() {
+		return entry.IsDir(), nil
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return false, fmt.Errorf("resolve template symlink %s: %w", path, err)
+	}
+	return info.IsDir(), nil
+}
+
+func enterTemplateDirectory(dirName string, active map[string]bool) (string, error) {
+	path, err := filepath.Abs(dirName)
+	if err != nil {
+		return "", err
+	}
+	path, err = filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", fmt.Errorf("resolve template directory %s: %w", dirName, err)
+	}
+	if active[path] {
+		return "", fmt.Errorf("template directory symlink cycle at %s", dirName)
+	}
+	active[path] = true
+	return path, nil
+}
+
+func uploadTemplates(tfmContext flowcore.FlowMachineContext, config *coreconfig.CoreConfig, mod *helperkv.Modifier, dirName string, templateFilter *string, active map[string]bool) ([]string, error) {
+	if followTemplateSymlinks() {
+		path, err := enterTemplateDirectory(dirName, active)
+		if err != nil {
+			return nil, err
+		}
+		defer delete(active, path)
+	}
+
 	// Open directory
 	files, err := os.ReadDir(dirName)
 	if err != nil {
@@ -52,10 +110,14 @@ func UploadTemplates(tfmContext flowcore.FlowMachineContext, config *coreconfig.
 	// Parse through files
 	for _, file := range files {
 		// Extract extension and name
-		if file.IsDir() { // Recurse folders
-			templateSubDir := dirName + "/" + file.Name()
+		templateSubDir := dirName + "/" + file.Name()
+		isDir, err := templateEntryIsDir(templateSubDir, file)
+		if err != nil {
+			return nil, err
+		}
+		if isDir { // Recurse folders
 			if templateFilter == nil || strings.Contains(templateSubDir, *templateFilter) {
-				warn, err := UploadTemplates(tfmContext, config, mod, dirName+"/"+file.Name(), templateFilter)
+				warn, err := uploadTemplates(tfmContext, config, mod, templateSubDir, templateFilter, active)
 				if err != nil || len(warn) > 0 {
 					return warn, err
 				}
@@ -93,21 +155,7 @@ func UploadTemplates(tfmContext flowcore.FlowMachineContext, config *coreconfig.
 				return nil, err
 			}
 
-			// Open file
-			f, err := os.Open(dirName + "/" + file.Name())
-			if err != nil {
-				return nil, err
-			}
-			defer f.Close()
-
-			// Read the file
-			fileInfo, err := file.Info()
-			if err != nil {
-				return nil, err
-			}
-
-			fileBytes := make([]byte, fileInfo.Size())
-			_, err = f.Read(fileBytes)
+			fileBytes, err := os.ReadFile(dirName + "/" + file.Name())
 			if err != nil {
 				return nil, err
 			}

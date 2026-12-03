@@ -28,7 +28,7 @@ This suite of tools provides functionality for creating, reading, and updating c
     * trcconfig -- for reading configurations
     * trcinit -- for initializing a configuration set over multiple projects.
     * trcx -- for extracting seed data that can be managed locally separate from the configuration templates.
-    * trcpub -- for publishing template changes.
+    * trcpub -- for publishing template changes. It follows template directory and file symlinks, retaining their visible paths in Vault; symlink cycles and broken links are errors. Inside the trcshz kernel, symlinks are skipped as before.
     * nc.so -- for dynamically loading configurations securely in memory.
             - this has been used successfully for a java microservice to pull in configuration files and public certificates all referenced in memory.  This means there is no configuration footprint on the filesystem.
             -- switching from dev to QA in this setup simply means using a different token.
