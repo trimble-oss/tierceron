@@ -2,6 +2,10 @@ Vico: Broadcasts issues and recommended fixes to chat
 -- if fix accepted - applies fix
 -- otherwise does nothing 
 
+The model-free local goinfer modules and their loaded-model GPU self-test are
+described in third_party/goinfer/README.md. Main modules building this plugin
+must supply their own replacements for both goinfer modules.
+
 In non-hardwired builds, model loading requires a CUDA-enabled build and a
 visible NVIDIA GPU device. Without them, Vico starts in direct-query mode without loading model weights,
 initializing CUDA, or running the model-ready/training hook. Device detection
