@@ -9,21 +9,22 @@ The GPU startup self-test is modified to compare the supplied loaded model's
 resident decode against the CPU over up to eight token positions, and to check
 batched prefill when available. It runs for each loaded model rather than
 caching results per backend and quantization. It can add significant startup
-time. A mismatch or decode error declines the resident path; a prefill decline
-is reported and retains the checked sequential path. The comparison is skipped
+time. A mismatch warns that GPU output may be inaccurate but retains the
+resident path. A decode or reference execution error declines the resident
+path; a prefill decline is reported and retains the sequential path. The comparison is skipped
 and reported when resident precision differs from the CPU model. Hardware-only
 self-tests without a loaded model are reported as skipped. This checks only the
 supplied model and does not replace upstream's multi-architecture fixture
-coverage. Real GPU validation is still required.
+coverage. A mismatch reports cosine similarity and relative L2 error when
+available. Real GPU validation is still required.
 
 `trcvico/go.mod` replaces both goinfer modules with this directory. Go module
 replacements are not inherited: each main module building Vico needs equivalent
-replacements. The pendentive-mutabilis replacement expects a sibling
-`tierceron` checkout. Its CI does not provide that checkout, so its local
-replacements require the sources to be supplied in the isolated run directory
-or changed to published module versions before affected builds can succeed.
-To return to upstream, remove both goinfer replacements in every main module;
-upstream's model fixtures and fixture-based self-test will then return.
+replacements. Pendentive and pendentive-mutabilis use published Tierceron
+module versions for their replacements; a Tierceron release and dependency
+update are needed before they consume changes here. To return to upstream,
+remove both goinfer replacements in every main module; upstream's model
+fixtures and fixture-based self-test will then return.
 
 The optional model-backed test uses an existing local model without copying it
 into the source tree:
@@ -33,3 +34,13 @@ VICO_SELFTEST_MODEL=/path/to/model.gguf go test github.com/townsendmerino/goinfe
 ```
 
 The test uses a fake resident backed by CPU inference; it is not a GPU test.
+
+On a CUDA host, run the real loaded-model test from the trcvico module:
+
+```
+GOWORK=off VICO_CUDA_SELFTEST_MODEL=/path/to/model.gguf go test -tags cuda github.com/townsendmerino/goinfer/cuda -run TestVicoLoadedModelCUDA -v
+```
+
+The test uses Vico's default GGUF int4 settings and fails if the resident CUDA
+path is unavailable or the startup self-test cannot run. A mismatch is
+reported as a warning while CUDA remains active.
