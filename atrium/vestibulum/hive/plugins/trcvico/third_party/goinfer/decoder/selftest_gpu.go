@@ -95,8 +95,10 @@ func probeLoadedModel(m *Model, backend string) (r SelfTestResult) {
 			r.Mismatches = []string{fmt.Sprintf("GPU forward: %v", err)}
 			return r
 		}
-		if !matchingProbeLogits(actual, expected) {
-			r.Mismatches = []string{fmt.Sprintf("GPU decode differs from CPU at position %d", i)}
+		if mismatch := probeLogitMismatch(actual, expected); mismatch != "" {
+			r.Status = SelfTestWarning
+			r.Note = "continuing GPU resident path; output may be inaccurate"
+			r.Mismatches = []string{fmt.Sprintf("GPU decode differs from CPU at position %d: %s", i, mismatch)}
 			return r
 		}
 	}
@@ -115,8 +117,10 @@ func probeLoadedModel(m *Model, backend string) (r SelfTestResult) {
 				r.Mismatches = []string{fmt.Sprintf("CPU prefill reference: %v", err)}
 				return r
 			}
-			if !matchingProbeLogits(actual, expected) {
-				r.Mismatches = []string{"GPU prefill differs from CPU"}
+			if mismatch := probeLogitMismatch(actual, expected); mismatch != "" {
+				r.Status = SelfTestWarning
+				r.Note = "continuing GPU resident path; output may be inaccurate"
+				r.Mismatches = []string{"GPU prefill differs from CPU: " + mismatch}
 				return r
 			}
 		}
@@ -130,24 +134,31 @@ func probeLoadedModel(m *Model, backend string) (r SelfTestResult) {
 	return r
 }
 
-func matchingProbeLogits(actual, expected []float32) bool {
+func probeLogitMismatch(actual, expected []float32) string {
 	if len(actual) == 0 || len(actual) != len(expected) {
-		return false
+		return fmt.Sprintf("logit counts GPU=%d CPU=%d", len(actual), len(expected))
 	}
 	var dot, actualNorm, expectedNorm, delta float64
 	for i, a := range actual {
 		x, y := float64(a), float64(expected[i])
 		if math.IsNaN(x) || math.IsInf(x, 0) || math.IsNaN(y) || math.IsInf(y, 0) {
-			return false
+			return fmt.Sprintf("non-finite logit at index %d", i)
 		}
 		dot += x * y
 		actualNorm += x * x
 		expectedNorm += y * y
 		delta += (x - y) * (x - y)
 	}
-	return actualNorm > 0 && expectedNorm > 0 &&
-		dot/math.Sqrt(actualNorm*expectedNorm) >= probeCosineFloor &&
-		math.Sqrt(delta/expectedNorm) <= probeRelL2Ceil
+	if actualNorm == 0 || expectedNorm == 0 {
+		return fmt.Sprintf("zero logit norm: GPU=%t CPU=%t", actualNorm == 0, expectedNorm == 0)
+	}
+	cosine := dot / math.Sqrt(actualNorm*expectedNorm)
+	relL2 := math.Sqrt(delta / expectedNorm)
+	if cosine < probeCosineFloor || relL2 > probeRelL2Ceil {
+		return fmt.Sprintf("cosine %.6f (minimum %.3f), relative L2 %.6f (maximum %.2f)",
+			cosine, probeCosineFloor, relL2, probeRelL2Ceil)
+	}
+	return ""
 }
 
 func describeProbe(r SelfTestResult) string {

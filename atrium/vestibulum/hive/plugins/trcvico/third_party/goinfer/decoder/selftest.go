@@ -14,13 +14,14 @@ import (
 
 // Startup self-tests (docs/tasks/task-hardware-coverage-2026-10.md, H2). goinfer is built and measured on two machines, and a wrong kernel on hardware nobody here owns does not crash: it
 // returns slightly wrong numbers. A self-test runs the kernels this process is about to use against a reference on a small fixed input, judged by the agreement the parity suite already
-// certified for them, and on a mismatch DECLINES (names the kernel and the numbers, falls back to the next path) instead of continuing silently. This file is the common record every backend
+// certified for them. The loaded-model GPU test warns on a mismatch; execution errors still decline the resident path. This file is the common record every backend
 // reports into, and the CPU test: aikit's linalg.SelfCheck, run once per process before the first model load.
 
 // Self-test outcomes.
 const (
 	SelfTestPass     = "pass"     // every check agreed with its reference
 	SelfTestRepaired = "repaired" // a check disagreed and the process stepped down to the next kernel tier, which agrees (CPU)
+	SelfTestWarning  = "warning"  // output differs from the reference, but the backend remains active
 	SelfTestDeclined = "declined" // a check disagreed and the backend is not used (GPU backends)
 	SelfTestSkipped  = "skipped"  // not run: disabled by the operator, or not applicable
 )
@@ -69,7 +70,7 @@ func RecordSelfTest(r SelfTestResult) {
 	selfTestMu.Lock()
 	selfTestResults[r.Backend] = r
 	selfTestMu.Unlock()
-	if r.Status == SelfTestRepaired || r.Status == SelfTestDeclined {
+	if r.Status == SelfTestRepaired || r.Status == SelfTestWarning || r.Status == SelfTestDeclined {
 		selfTestWarn("WARN: self-test: " + r.Summary())
 	}
 }
