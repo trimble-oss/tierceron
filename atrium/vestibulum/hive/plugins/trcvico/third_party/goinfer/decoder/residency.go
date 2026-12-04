@@ -1185,8 +1185,7 @@ func (m *Model) withResidency() *Model {
 		return m
 	}
 	m.resident = rf
-	// Test this loaded model with the device context this resident already holds. A mismatch drops the resident and continues on the CPU
-	// path with the reason on the decode path (the existing decline route), instead of producing wrong numbers silently.
+	// A numerical mismatch warns and retains the resident; probe execution errors decline it.
 	if r, ran := gpuProbeAfterResident(m); ran && r.Status == SelfTestDeclined {
 		_ = rf.Close()
 		m.resident = nil
