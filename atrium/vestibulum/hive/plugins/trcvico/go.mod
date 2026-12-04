@@ -2,6 +2,10 @@ module github.com/trimble-oss/tierceron/atrium/vestibulum/hive/plugins/trcvico
 
 replace github.com/trimble-oss/tierceron-core/v2 => ../../../../../../tierceron-core
 
+replace github.com/townsendmerino/goinfer => ./third_party/goinfer
+
+replace github.com/townsendmerino/goinfer/cuda => ./third_party/goinfer/cuda
+
 go 1.27.4
 
 require (
