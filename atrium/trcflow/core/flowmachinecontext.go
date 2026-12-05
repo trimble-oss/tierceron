@@ -76,6 +76,7 @@ type TrcFlowMachineContext struct {
 	Env                       string
 	Id                        int // podnumber
 	RawTrcdbMode              bool
+	TrcdbMode                 string
 	FlowControllerInit        bool
 	FlowControllerUpdateLock  sync.Mutex
 	FlowControllerUpdateAlert chan string
@@ -104,6 +105,10 @@ type TrcFlowMachineContext struct {
 }
 
 var _ flowcore.FlowMachineContext = (*TrcFlowMachineContext)(nil)
+
+func (tfmContext *TrcFlowMachineContext) GetTrcdbMode() string {
+	return tfmContext.TrcdbMode
+}
 
 func (tfmContext *TrcFlowMachineContext) GetEnv() string {
 	return tfmContext.Env
@@ -728,13 +733,18 @@ func (tfmContext *TrcFlowMachineContext) seedTrcDBCycle(tfContext *TrcFlowContex
 				tfmContext.GetTableModifierLock(),
 			)
 		*/
-		tfmContext.seedTrcDBFromVault(tfContext, nil) // New implementation - direct approach
+		seedErr := tfmContext.seedTrcDBFromVault(tfContext, nil)
 
 		tfmContext.GetTableModifierLock().Lock()
 		for _, trigger := range removedTriggers {
 			tfmContext.TierceronEngine.Database.CreateTrigger(tfmContext.TierceronEngine.Context, trigger)
 		}
 		tfmContext.GetTableModifierLock().Unlock()
+		if seedErr != nil && tfmContext.TrcdbMode == "sparse" && tfContext.CustomSeedTrcDb != nil {
+			tfmContext.Log("Sparse Vault index seed failed: "+tfContext.FlowHeader.TableName(), seedErr)
+			seedInitCompleteChan <- false
+			return
+		}
 		seedInitCompleteChan <- true
 		if importChan, ok := tfContext.RemoteDataSource["vaultImportChannel"].(chan bool); ok {
 			importChan <- true
@@ -836,7 +846,16 @@ func (tfmContext *TrcFlowMachineContext) SyncTableCycle(tcflowContext flowcore.F
 	} else {
 		seedInitComplete <- true
 	}
-	<-seedInitComplete
+	if !<-seedInitComplete {
+		tfContext.SetFlowState(flowcorehelper.CurrentFlowState{State: -1, SyncMode: "sparse seed failed"})
+		tfContext.CancelTheContext()
+		tfmContext.FlowControllerLock.Lock()
+		if tfmContext.InitConfigWG != nil {
+			tfmContext.InitConfigWG.Done()
+		}
+		tfmContext.FlowControllerLock.Unlock()
+		return
+	}
 	if tfContext.WantsInitNotify && tfContext.FlowHeader.TableName() != flowcore.TierceronControllerFlow.FlowName() {
 		if tfContext.GetFlowStateAlias() != "" {
 			dfstat.UpdateDataFlowStatistic("Flows", tfContext.GetFlowStateAlias(), "Load complete", "2", 1, tfmContext.Log)

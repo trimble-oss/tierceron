@@ -39,26 +39,43 @@ import (
 	sqle "github.com/dolthub/go-mysql-server/sql"
 )
 
-func rawTrcdbModeEnabled(pluginConfig map[string]any) bool {
-	if pluginConfig == nil {
-		return false
+func trcdbMode(pluginConfig map[string]any, isKernelZ bool) (string, error) {
+	if value, ok := pluginConfig["trcdb_mode"]; ok {
+		mode, ok := value.(string)
+		if !ok || (mode != "full" && mode != "raw" && mode != "sparse") {
+			return "", fmt.Errorf("invalid trcdb_mode: expected full, raw, or sparse")
+		}
+		if mode == "sparse" && !isKernelZ {
+			return "", fmt.Errorf("trcdb_mode sparse requires trcshz")
+		}
+		return mode, nil
 	}
-	rawValue, ok := pluginConfig["raw_trcdb_mode"]
-	if !ok {
-		return false
+	if value, ok := pluginConfig["raw_trcdb_mode"]; ok {
+		var raw bool
+		switch value := value.(type) {
+		case bool:
+			raw = value
+		case string:
+			var err error
+			raw, err = strconv.ParseBool(value)
+			if err != nil {
+				return "", fmt.Errorf("invalid legacy raw_trcdb_mode: %w", err)
+			}
+		default:
+			return "", fmt.Errorf("invalid legacy raw_trcdb_mode")
+		}
+		if raw {
+			return "raw", nil
+		}
 	}
-	switch typed := rawValue.(type) {
-	case bool:
-		return typed
-	case string:
-		enabled, err := strconv.ParseBool(typed)
-		return err == nil && enabled
-	default:
-		return false
-	}
+	return "full", nil
 }
 
 func BootFlowMachine(flowMachineInitContext *flowcore.FlowMachineInitContext, driverConfig *config.DriverConfig, pluginConfig map[string]any, logger *log.Logger) (any, error) {
+	mode, err := trcdbMode(pluginConfig, kernelopts.BuildOptions.IsKernelZ())
+	if err != nil {
+		return nil, err
+	}
 	if logger == nil {
 		logger = driverConfig.CoreConfig.Log
 	}
@@ -70,7 +87,6 @@ func BootFlowMachine(flowMachineInitContext *flowcore.FlowMachineInitContext, dr
 	var tfmContext *trcflowcore.TrcFlowMachineContext
 	var vault *sys.Vault
 	var goMod *helperkv.Modifier
-	var err error
 
 	_, goMod, vault, err = eUtils.InitVaultMod(driverConfig)
 	if err != nil {
@@ -140,7 +156,8 @@ func BootFlowMachine(flowMachineInitContext *flowcore.FlowMachineInitContext, dr
 		ShellRunner:               driverConfig.ShellRunner,
 		Env:                       pluginConfig["env"].(string),
 		Id:                        kernelOrdinal,
-		RawTrcdbMode:              rawTrcdbModeEnabled(pluginConfig),
+		RawTrcdbMode:              mode != "full",
+		TrcdbMode:                 mode,
 		IsSupportedFlow:           flowMachineInitContext.IsSupportedFlow,
 		ShouldLoadRow:             flowMachineInitContext.ShouldLoadRow,
 		GetAdditionalFlowsByState: flowMachineInitContext.GetTestFlowsByState, // Chewbacca say what?!?!
@@ -165,6 +182,9 @@ func BootFlowMachine(flowMachineInitContext *flowcore.FlowMachineInitContext, dr
 	logger.Println("Grabbing configs.")
 	for i := 0; i < len(projects); i++ {
 		eUtils.LogInfo(driverConfig.CoreConfig, fmt.Sprintf("Loading service: %s", services[i]))
+		if mode == "sparse" && services[i] == "Database" {
+			continue
+		}
 
 		var regionValues []string
 
@@ -310,7 +330,7 @@ func BootFlowMachine(flowMachineInitContext *flowcore.FlowMachineInitContext, dr
 	if !rawTrcdbMode {
 		businessFlows = flowMachineInitContext.GetFilteredBusinessFlows(kernelOrdinal)
 	} else {
-		logger.Println("raw_trcdb_mode enabled; skipping business flow startup")
+		logger.Printf("trcdb_mode=%s; skipping business flow startup", mode)
 	}
 
 	for _, enhancement := range businessFlows {
@@ -360,7 +380,7 @@ func BootFlowMachine(flowMachineInitContext *flowcore.FlowMachineInitContext, dr
 	if !rawTrcdbMode {
 		extensionAuthComponents = buildopts.BuildOptions.GetExtensionAuthComponents(trcIdentityConfig)
 	} else {
-		logger.Println("raw_trcdb_mode enabled; skipping extensionAuthComponents startup")
+		logger.Printf("trcdb_mode=%s; skipping extensionAuthComponents startup", mode)
 	}
 
 	if len(extensionAuthComponents) > 0 {
@@ -407,6 +427,7 @@ func BootFlowMachine(flowMachineInitContext *flowcore.FlowMachineInitContext, dr
 		Env:                       pluginConfig["env"].(string),
 		Id:                        kernelOrdinal,
 		RawTrcdbMode:              rawTrcdbMode,
+		TrcdbMode:                 mode,
 		IsSupportedFlow:           flowMachineInitContext.IsSupportedFlow,
 		ShouldLoadRow:             flowMachineInitContext.ShouldLoadRow,
 		GetAdditionalFlowsByState: flowMachineInitContext.GetTestFlowsByState,
@@ -656,7 +677,7 @@ func BootFlowMachine(flowMachineInitContext *flowcore.FlowMachineInitContext, dr
 		if !rawTrcdbMode {
 			testFlows = flowMachineInitContext.GetTestFlows()
 		} else {
-			logger.Println("raw_trcdb_mode enabled; skipping testFlows startup")
+			logger.Printf("trcdb_mode=%s; skipping testFlows startup", mode)
 		}
 
 		for _, test := range testFlows {
@@ -698,7 +719,7 @@ func BootFlowMachine(flowMachineInitContext *flowcore.FlowMachineInitContext, dr
 			}
 		}()
 	} else {
-		logger.Println("Harbinger startup skipped: raw_trcdb_mode is enabled")
+		logger.Printf("Harbinger startup skipped: trcdb_mode=%s", mode)
 	}
 
 	logger.Println("ProcessFlows complete.")
