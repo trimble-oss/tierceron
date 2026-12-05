@@ -1109,6 +1109,9 @@ func CommonMain(envPtr *string, envCtxPtr *string,
 					if rawTrcdbMode, ok := (*configMap)["raw_trcdb_mode"]; ok {
 						(*pluginConfig)["raw_trcdb_mode"] = rawTrcdbMode
 					}
+					if trcdbMode, ok := (*configMap)["trcdb_mode"]; ok {
+						(*pluginConfig)["trcdb_mode"] = trcdbMode
+					}
 				}
 				if trcPlugin, ok := (*pluginConfig)["trcplugin"].(string); ok && trcPlugin == "trcshtalk" {
 					if trcshtalkMode, ok := (*configMap)["trcshtalk_mode"].(string); ok && trcshtalkMode != "" {

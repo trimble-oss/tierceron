@@ -759,6 +759,9 @@ func (pluginHandler *PluginHandler) PluginserviceStart(driverConfig *config.Driv
 		if rawTrcdbMode, ok := pluginHandler.DeploymentConfig["raw_trcdb_mode"]; ok {
 			pluginConfig["raw_trcdb_mode"] = rawTrcdbMode
 		}
+		if trcdbMode, ok := pluginHandler.DeploymentConfig["trcdb_mode"]; ok {
+			pluginConfig["trcdb_mode"] = trcdbMode
+		}
 	}
 
 	if !plugincoreopts.BuildOptions.IsPluginHardwired() {
@@ -1051,6 +1054,14 @@ func (pluginHandler *PluginHandler) PluginserviceStart(driverConfig *config.Driv
 				for _, configValue := range serviceConfig {
 					if configMap, ok := configValue.(*map[string]any); ok {
 						(*configMap)["raw_trcdb_mode"] = rawTrcdbMode
+					}
+				}
+			}
+			if trcdbMode, ok := pluginHandler.DeploymentConfig["trcdb_mode"]; ok {
+				serviceConfig["trcdb_mode"] = trcdbMode
+				for _, configValue := range serviceConfig {
+					if configMap, ok := configValue.(*map[string]any); ok {
+						(*configMap)["trcdb_mode"] = trcdbMode
 					}
 				}
 			}

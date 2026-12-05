@@ -189,6 +189,9 @@ func RawTrcdbModeEnabledWithConfig(configContext *core.ConfigContext) bool {
 	if configContext == nil || configContext.Config == nil {
 		return false
 	}
+	if mode, ok := (*configContext.Config)["trcdb_mode"].(string); ok {
+		return mode == "raw" || mode == "sparse"
+	}
 	rawValue, ok := (*configContext.Config)["raw_trcdb_mode"]
 	if !ok {
 		return false
