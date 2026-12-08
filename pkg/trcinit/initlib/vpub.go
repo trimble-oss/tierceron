@@ -2,10 +2,12 @@ package initlib
 
 import (
 	"fmt"
+	"html/template"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"text/template/parse"
 
 	flowcore "github.com/trimble-oss/tierceron-core/v2/flow"
 
@@ -24,6 +26,16 @@ func followTemplateSymlinks() bool {
 }
 
 func UploadTemplateDirectory(tfmContext flowcore.FlowMachineContext, config *coreconfig.CoreConfig, mod *helperkv.Modifier, dirName string, templateFilter *string) ([]string, error) {
+	return uploadTemplateDirectory(tfmContext, config, mod, dirName, templateFilter, false)
+}
+
+// UploadTemplateDirectoryWithMappingRepair opts into restoring conventional
+// bindings for missing template parents without changing existing bindings.
+func UploadTemplateDirectoryWithMappingRepair(tfmContext flowcore.FlowMachineContext, config *coreconfig.CoreConfig, mod *helperkv.Modifier, dirName string, templateFilter *string) ([]string, error) {
+	return uploadTemplateDirectory(tfmContext, config, mod, dirName, templateFilter, true)
+}
+
+func uploadTemplateDirectory(tfmContext flowcore.FlowMachineContext, config *coreconfig.CoreConfig, mod *helperkv.Modifier, dirName string, templateFilter *string, repairMappings bool) ([]string, error) {
 	active := make(map[string]bool)
 	if followTemplateSymlinks() {
 		if _, err := enterTemplateDirectory(dirName, active); err != nil {
@@ -47,7 +59,7 @@ func UploadTemplateDirectory(tfmContext flowcore.FlowMachineContext, config *cor
 			return nil, err
 		}
 		if isDir {
-			warn, err := uploadTemplates(tfmContext, config, mod, pathName, templateFilter, active)
+			warn, err := uploadTemplates(tfmContext, config, mod, pathName, templateFilter, active, repairMappings)
 			if err != nil || len(warn) > 0 {
 				fmt.Fprintf(os.Stderr, "Upload templates couldn't be completed. %v", err)
 				return warn, err
@@ -58,7 +70,7 @@ func UploadTemplateDirectory(tfmContext flowcore.FlowMachineContext, config *cor
 }
 
 func UploadTemplates(tfmContext flowcore.FlowMachineContext, config *coreconfig.CoreConfig, mod *helperkv.Modifier, dirName string, templateFilter *string) ([]string, error) {
-	return uploadTemplates(tfmContext, config, mod, dirName, templateFilter, make(map[string]bool))
+	return uploadTemplates(tfmContext, config, mod, dirName, templateFilter, make(map[string]bool), false)
 }
 
 func templateEntryIsDir(path string, entry fs.DirEntry) (bool, error) {
@@ -88,7 +100,7 @@ func enterTemplateDirectory(dirName string, active map[string]bool) (string, err
 	return path, nil
 }
 
-func uploadTemplates(tfmContext flowcore.FlowMachineContext, config *coreconfig.CoreConfig, mod *helperkv.Modifier, dirName string, templateFilter *string, active map[string]bool) ([]string, error) {
+func uploadTemplates(tfmContext flowcore.FlowMachineContext, config *coreconfig.CoreConfig, mod *helperkv.Modifier, dirName string, templateFilter *string, active map[string]bool, repairMappings bool) ([]string, error) {
 	if followTemplateSymlinks() {
 		path, err := enterTemplateDirectory(dirName, active)
 		if err != nil {
@@ -117,7 +129,7 @@ func uploadTemplates(tfmContext flowcore.FlowMachineContext, config *coreconfig.
 		}
 		if isDir { // Recurse folders
 			if templateFilter == nil || strings.Contains(templateSubDir, *templateFilter) {
-				warn, err := uploadTemplates(tfmContext, config, mod, templateSubDir, templateFilter, active)
+				warn, err := uploadTemplates(tfmContext, config, mod, templateSubDir, templateFilter, active, repairMappings)
 				if err != nil || len(warn) > 0 {
 					return warn, err
 				}
@@ -188,9 +200,96 @@ func uploadTemplates(tfmContext flowcore.FlowMachineContext, config *coreconfig.
 			if err != nil || len(warn) > 0 {
 				return warn, err
 			}
+			if repairMappings {
+				if dirSplit[0] == "Common" || strings.HasSuffix(file.Name(), ".mf.tmpl") {
+					config.Log.Printf("Skipping inferred mapping repair for certificate/Common template %s\n", templateSubDir)
+					continue
+				}
+				if len(dirSplit) < 2 {
+					return nil, fmt.Errorf("mapping repair requires project/service directories: %s", templateSubDir)
+				}
+				mappingPath := strings.TrimSuffix(templatePath, "/template-file")
+				existing, err := mod.ReadData(mappingPath)
+				if err != nil {
+					return nil, fmt.Errorf("read template mapping %s: %w", mappingPath, err)
+				}
+				if existing != nil {
+					config.Log.Printf("Preserved existing template mapping %s\n", mappingPath)
+					continue
+				}
+				mappings, err := inferTemplateMappings(string(fileBytes), dirSplit[1], valuePath, extractedValues)
+				if err != nil {
+					return nil, fmt.Errorf("infer template mappings for %s: %w", templateSubDir, err)
+				}
+				if len(mappings) == 0 {
+					continue
+				}
+				// Modifier's existing API has no CAS. Repair requires exclusive
+				// access to template mappings while the publish command runs.
+				warn, err = mod.Write(mappingPath, mappings, config.Log)
+				if err != nil {
+					return warn, fmt.Errorf("write template mapping %s: %w", mappingPath, err)
+				}
+				if len(warn) > 0 {
+					return warn, nil
+				}
+				config.Log.Printf("Restored template mapping %s\n", mappingPath)
+			}
 		} else {
 			config.Log.Printf("\tSkippping template (templates must end in .tmpl):\t%s\n", file.Name())
 		}
 	}
 	return nil, nil
+}
+
+func inferTemplateMappings(content, service, valuePath string, defaults map[string]any) (map[string]any, error) {
+	t, err := template.New("template").Parse(content)
+	if err != nil {
+		return nil, err
+	}
+	mappings := make(map[string]any)
+	for _, node := range t.Tree.Root.Nodes {
+		if _, ok := node.(*parse.TextNode); ok {
+			continue
+		}
+		action, ok := node.(*parse.ActionNode)
+		if !ok {
+			return nil, fmt.Errorf("mapping repair does not infer links within template control flow")
+		}
+		if len(action.Pipe.Decl) != 0 || len(action.Pipe.Cmds) != 1 {
+			return nil, fmt.Errorf("mapping repair supports only bare fields and or defaults (line %d)", action.Line)
+		}
+		args := action.Pipe.Cmds[0].Args
+		var field *parse.FieldNode
+		bucket := "super-secrets/" + service
+		switch len(args) {
+		case 1:
+			field, _ = args[0].(*parse.FieldNode)
+		case 3:
+			fn, ok := args[0].(*parse.IdentifierNode)
+			if !ok || fn.Ident != "or" {
+				return nil, fmt.Errorf("unsupported mapping action (line %d)", action.Line)
+			}
+			field, _ = args[1].(*parse.FieldNode)
+			bucket = valuePath
+		default:
+			return nil, fmt.Errorf("unsupported mapping action (line %d)", action.Line)
+		}
+		if field == nil || len(field.Ident) != 1 || strings.Contains(field.Ident[0], "~") {
+			return nil, fmt.Errorf("mapping repair requires a simple field name (line %d)", action.Line)
+		}
+		key := field.Ident[0]
+		valueKey := key
+		if bucket == valuePath {
+			valueKey = strings.ReplaceAll(key, "_", ".")
+			if _, ok := defaults[valueKey]; !ok {
+				return nil, fmt.Errorf("mapping default was not published for field %s", key)
+			}
+		}
+		if previous, ok := mappings[key].([]string); ok && (previous[0] != bucket || previous[1] != valueKey) {
+			return nil, fmt.Errorf("conflicting mappings for field %s", key)
+		}
+		mappings[key] = []string{bucket, valueKey}
+	}
+	return mappings, nil
 }

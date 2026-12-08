@@ -29,6 +29,23 @@ This suite of tools provides functionality for creating, reading, and updating c
     * trcinit -- for initializing a configuration set over multiple projects.
     * trcx -- for extracting seed data that can be managed locally separate from the configuration templates.
     * trcpub -- for publishing template changes. It follows template directory and file symlinks, retaining their visible paths in Vault; symlink cycles and broken links are errors. Inside the trcshz kernel, symlinks are skipped as before.
+      Add `-repairMappings` to restore missing or deleted template parent mappings. Without this flag, publishing never creates mappings.
+      Live mapping records (including custom bindings) are preserved in full; missing keys within live records are not repaired.
+      Bare `{{.key}}` fields link to `super-secrets/<service>`, while `{{or .key "default"}}` fields link to that template's published `values` record.
+      Repair never reads or writes secret values, but normal template/default publication still occurs.
+      Repair uses existing Vault read/write methods without changing the secret/memlock layer.
+      Do not run it alongside other mapping writers: the existence check and write are not atomic. Read/write failures are reported.
+      The token additionally needs read and write permissions on the parent template's KVv2 data path.
+      Inference for missing records supports simple top-level fields and `or` defaults; unsupported actions fail rather than guessing.
+      Common and certificate (`.mf.tmpl`) mappings are skipped and logged. Deleted custom bindings cannot be inferred and must be restored explicitly with a seed.
+
+      If existing service secrets extract as placeholders because a template parent mapping is missing, run from the directory containing `trc_templates`. Replace `Project/Service` and `Service` with the relevant template project and service:
+
+      ```sh
+      trcpub -env=dev -token="$VAULT_TOKEN" -addr="$VAULT_ADDR" -templateFilter=Project/Service -repairMappings
+      trcx -env=dev -token="$VAULT_TOKEN" -addr="$VAULT_ADDR" -serviceFilter=Service
+      ```
+
     * nc.so -- for dynamically loading configurations securely in memory.
             - this has been used successfully for a java microservice to pull in configuration files and public certificates all referenced in memory.  This means there is no configuration footprint on the filesystem.
             -- switching from dev to QA in this setup simply means using a different token.

@@ -89,6 +89,7 @@ func CommonMain(envPtr *string,
 	logFilePtr := flagset.String("log", "./"+coreopts.BuildOptions.GetFolderPrefix(nil)+"pub.log", "Output path for log files")
 	roleEntityPtr := flagset.String("approle", "configpub.yml", "Name of auth config file - example.yml (optional)")
 	filterTemplatePtr := flagset.String("templateFilter", "", "Specifies which templates to filter")
+	repairMappingsPtr := flagset.Bool("repairMappings", false, "Restore missing template parent mappings using inferred standard links; preserve existing mappings and secret values; requires no concurrent mapping writers")
 
 	// If running from trcshcmd (IsShellCommand), redirect output to io/STDIO in memfs
 	var outWriter io.Writer = os.Stderr
@@ -223,7 +224,11 @@ func CommonMain(envPtr *string,
 	eUtils.CheckError(driverConfigBase.CoreConfig, err, true)
 	mod.Env = envBasis
 
-	warn, err := il.UploadTemplateDirectory(nil, driverConfigBase.CoreConfig, mod, *dirPtr, filterTemplatePtr)
+	upload := il.UploadTemplateDirectory
+	if *repairMappingsPtr {
+		upload = il.UploadTemplateDirectoryWithMappingRepair
+	}
+	warn, err := upload(nil, driverConfigBase.CoreConfig, mod, *dirPtr, filterTemplatePtr)
 	if err != nil {
 		if strings.Contains(err.Error(), "x509: certificate") {
 			fmt.Fprintf(outWriter, "Template upload failure %s\n", err.Error())
