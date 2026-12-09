@@ -892,6 +892,9 @@ func TrcUpdate(ctx context.Context, req *logical.Request, reqData *framework.Fie
 
 			// Listen on sha256 channel....
 			<-tokenEnvMap["trcsha256chan"].(chan bool)
+			if deployErr, ok := tokenEnvMap["trcdeployerror"].(error); ok {
+				return logical.ErrorResponse("%s", deployErr.Error()), nil
+			}
 			var sha256 string
 			if sha256Interface, shaOk := tokenEnvMap["trcsha256"]; shaOk {
 				sha256 = sha256Interface.(string)
