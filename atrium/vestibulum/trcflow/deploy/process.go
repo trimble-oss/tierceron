@@ -87,6 +87,17 @@ func PluginDeployEnvFlow(flowMachineInitContext *flowcore.FlowMachineInitContext
 	return err
 }
 
+func rejectPluginService(pluginName string, pluginConfig, vaultPluginSignature map[string]any) error {
+	if vaultPluginSignature["trctype"] != "trcshpluginservice" {
+		return nil
+	}
+
+	err := fmt.Errorf("curator does not deploy trcshpluginservice %s", pluginName)
+	pluginConfig["trcdeployerror"] = err
+	factory.PushPluginSha(nil, pluginConfig, nil)
+	return err
+}
+
 func PluginDeployFlow(flowMachineInitContext *flowcore.FlowMachineInitContext, driverConfig *config.DriverConfig, pluginConfig map[string]any, logger *log.Logger) (result any, resultErr error) {
 	endOperation := memprotectopts.BeginProtectedOperation()
 	defer func() {
@@ -153,6 +164,11 @@ func PluginDeployFlow(flowMachineInitContext *flowcore.FlowMachineInitContext, d
 	if ptcErr != nil {
 		eUtils.LogErrorMessage(carrierDriverConfig.CoreConfig, fmt.Sprintf("PluginDeployFlow failure: env: %s plugin load failure: %s", carrierDriverConfig.CoreConfig.Env, ptcErr.Error()), false)
 		return nil, ptcErr
+	}
+
+	if err := rejectPluginService(pluginName, pluginConfig, vaultPluginSignature); err != nil {
+		logger.Printf("PluginDeployFlow: %s\n", err)
+		return nil, err
 	}
 
 	// grabbing configs
