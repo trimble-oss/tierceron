@@ -16,17 +16,14 @@ import (
 	"github.com/trimble-oss/tierceron-nute-core/mashupsdk"
 	"github.com/trimble-oss/tierceron-nute/g3nd/g3nmash"
 	"github.com/trimble-oss/tierceron-nute/g3nd/g3nworld"
+	spiraldata "github.com/trimble-oss/tierceron/atrium/vestibulum/hive/plugins/trcfenestra/spirals/data"
 
 	"github.com/trimble-oss/tierceron-nute/g3nd/worldg3n/g3nrender"
 
 	"github.com/g3n/engine/geometry"
 )
 
-var (
-	sqrtfive    float64 = float64(math.Sqrt(float64(5.0)))
-	goldenRatio float64 = (float64(1.0) + sqrtfive) / (float64(2.0))
-	ctrlel      *g3nmash.G3nDetailedElement
-)
+var ctrlel *g3nmash.G3nDetailedElement
 
 type CurveRenderer struct {
 	g3nrender.GenericRenderer
@@ -79,9 +76,7 @@ func (cr *CurveRenderer) top() *CurveMesh {
 
 // Calculates real and imaginary parts of Binet's Formula with given input and returns the value
 func binetFormula(n float64) complex128 {
-	real := (float64(math.Pow(goldenRatio, n)) - float64(math.Cos(float64(math.Pi)*n)*math.Pow(goldenRatio, -n))) / sqrtfive
-	imag := (float64(-1.0) * float64(math.Sin(math.Pi*n)) * float64(math.Pow(goldenRatio, -n))) / sqrtfive
-	return complex(real, imag)
+	return spiraldata.BinetFormula(n)
 }
 
 // Returns and attaches a mesh to provided g3n element at given vector position

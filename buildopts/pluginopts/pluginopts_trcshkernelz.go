@@ -6,6 +6,7 @@ import (
 	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig"
 	flowcore "github.com/trimble-oss/tierceron-core/v2/flow"
 	trcdbcore "github.com/trimble-oss/tierceron/atrium/vestibulum/hive/plugins/trcdb/hcore"
+	fenestracore "github.com/trimble-oss/tierceron/atrium/vestibulum/hive/plugins/trcfenestra/hcore"
 	talkcore "github.com/trimble-oss/tierceron/atrium/vestibulum/hive/plugins/trcshtalk/ttcore"
 	talkctlcore "github.com/trimble-oss/tierceron/atrium/vestibulum/hive/plugins/trctalkctl/hcore"
 	trcshcore "github.com/trimble-oss/tierceron/atrium/vestibulum/hive/plugins/trctrcsh/core"
@@ -21,6 +22,8 @@ func GetConfigPaths(pluginName string) []string {
 		return talkcore.GetConfigPaths(pluginName)
 	case "talkctl":
 		return talkctlcore.GetConfigPaths(pluginName)
+	case "fenestra":
+		return fenestracore.GetConfigPaths(pluginName)
 	}
 	return []string{}
 }
@@ -34,6 +37,8 @@ func Init(pluginName string, properties *map[string]any) {
 		talkcore.Init(pluginName, properties)
 	case "talkctl":
 		talkctlcore.Init(pluginName, properties)
+	case "fenestra":
+		fenestracore.Init(pluginName, properties)
 	}
 }
 
