@@ -1242,7 +1242,10 @@ func CommonMain(envPtr *string,
 			dConfig.SubSectionName = *eUtils.ServiceNameFilterPtr
 		}
 
-		il.SeedVault(dConfig)
+		if err := il.SeedVault(dConfig); err != nil {
+			eUtils.LogErrorObject(driverConfigBase.CoreConfig, err, true)
+			return
+		}
 	}
 
 	driverConfigBase.CoreConfig.Log.SetPrefix("[INIT]")
