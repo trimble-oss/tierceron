@@ -579,27 +579,9 @@ func GenerateSeedsFromVaultRaw(driverConfig *config.DriverConfig, fromVault bool
 			return "", false, "", valValidateError
 		}
 
-		encryptSecretErr := xencrypt.SetEncryptionSecret(driverConfig)
-		if encryptSecretErr != nil {
-			eUtils.LogErrorObject(driverConfig.CoreConfig, encryptSecretErr, false)
-			return "", false, "", encryptSecretErr
-		}
-
-		encryption, encryptErr := xencrypt.GetEncryptors(secretCombinedSection)
-		if encryptErr != nil {
-			eUtils.LogErrorObject(driverConfig.CoreConfig, encryptErr, false)
-			return "", false, "", encryptErr
-		}
-
-		if driverConfig.Trcxr {
-			xencrypt.FieldReader(xencrypt.CreateEncryptedReadMap(driverConfig.Trcxe[1]), secretCombinedSection, valueCombinedSection, encryption)
-		} else {
-			fieldChangedMap, encryptedChangedMap, promptErr := xencrypt.PromptUserForFields(driverConfig.Trcxe[0], driverConfig.Trcxe[1], encryption)
-			if promptErr != nil {
-				eUtils.LogErrorObject(driverConfig.CoreConfig, promptErr, false)
-				return "", false, "", promptErr
-			}
-			xencrypt.FieldReplacer(fieldChangedMap, encryptedChangedMap, secretCombinedSection, valueCombinedSection)
+		if err := xencrypt.UpdateSeedFields(driverConfig, secretCombinedSection, valueCombinedSection); err != nil {
+			eUtils.LogErrorObject(driverConfig.CoreConfig, err, false)
+			return "", false, "", err
 		}
 	}
 
