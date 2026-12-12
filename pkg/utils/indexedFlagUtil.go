@@ -50,6 +50,14 @@ func checkInitFlagHelper() {
 }
 
 func CheckInitFlags(flagset *flag.FlagSet, arguments []string) error {
+	return checkIndexedFlags(flagset, arguments, true)
+}
+
+func CheckXFlags(flagset *flag.FlagSet, arguments []string) error {
+	return checkIndexedFlags(flagset, arguments, false)
+}
+
+func checkIndexedFlags(flagset *flag.FlagSet, arguments []string, initMode bool) error {
 	filtered := false
 	initglobals(flagset)
 	parseErr := flagset.Parse(arguments)
@@ -96,7 +104,7 @@ func CheckInitFlags(flagset *flag.FlagSet, arguments []string) error {
 	}
 
 	// These two filters are used differently between x and init so this is modifying incoming params to what is expected inside shared helpers.
-	if len(*IndexValueFilterPtr) > 0 && len(*ServiceNameFilterPtr) == 0 {
+	if initMode && *IndexedPtr == "" && len(*IndexValueFilterPtr) > 0 && len(*ServiceNameFilterPtr) == 0 {
 		*ServiceNameFilterPtr = *IndexValueFilterPtr
 		*IndexValueFilterPtr = ""
 	}

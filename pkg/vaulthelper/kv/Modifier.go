@@ -28,6 +28,8 @@ import (
 
 var EMPTY_STRING string = ""
 
+var ErrLatestAvailable = errors.New("could not read a surviving Vault version")
+
 // Set all paths that don't use environments to true
 var noEnvironments = map[string]bool{
 	"templates/": true,
@@ -51,6 +53,7 @@ type Modifier struct {
 	EnvBasis        string
 	Regions         []string // Supported regions
 	Version         string   // Version for data
+	LatestAvailable bool     // Try older KV versions on tombstoned latest extraction reads.
 	VersionFilter   []string // Used to filter vault paths
 	TemplatePath    string   // Path to template we are processing.
 	ProjectIndex    []string // Which projects are indexed.
@@ -136,6 +139,7 @@ func NewModifier(insecure bool, tokenPtr *string, addressPtr *string, env string
 			checkoutModifier.logger = logger
 			checkoutModifier.EnvBasis = env
 			checkoutModifier.Regions = regions
+			checkoutModifier.LatestAvailable = false
 			checkoutModifier.Version = ""               // Version for data
 			checkoutModifier.VersionFilter = []string{} // Used to filter vault paths
 			checkoutModifier.TemplatePath = ""          // Path to template we are processing.
@@ -605,6 +609,12 @@ processResult:
 		}
 	}
 
+	if m.LatestAvailable && err == nil && (strings.HasPrefix(path, "super-secrets/") || strings.HasPrefix(path, "values/")) {
+		secret, err = m.readPastTombstone(fullPath, secret)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if secret == nil {
 		return nil, err
 	}
@@ -700,6 +710,41 @@ processResult:
 		return nil, nil // Handle deleted, but not destroyed data from vault.
 	}
 	return nil, errors.New("could not get data from vault response")
+}
+
+func (m *Modifier) readPastTombstone(fullPath string, secret *api.Secret) (*api.Secret, error) {
+	var requested int64
+	for secret != nil {
+		if secret.Data["data"] != nil {
+			return secret, nil
+		}
+		meta, _ := secret.Data["metadata"].(map[string]any)
+		destroyed, _ := meta["destroyed"].(bool)
+		deleted, _ := meta["deletion_time"].(string)
+		if !destroyed && deleted == "" {
+			if requested == 0 {
+				return secret, nil
+			}
+			break
+		}
+		number, _ := meta["version"].(json.Number)
+		version, err := number.Int64()
+		if err != nil || version < 1 || (requested != 0 && version != requested) {
+			return nil, fmt.Errorf("%w: invalid tombstone version at %s", ErrLatestAvailable, fullPath)
+		}
+		if version == 1 {
+			break
+		}
+		requested = version - 1
+		secret, err = m.logical.ReadWithData(fullPath, map[string][]string{"version": {strconv.FormatInt(requested, 10)}})
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrLatestAvailable, err)
+		}
+	}
+	if secret == nil && requested == 0 {
+		return nil, nil // The key itself does not exist.
+	}
+	return nil, fmt.Errorf("%w at %s", ErrLatestAvailable, fullPath)
 }
 
 func protectReadDataString(value *string, shared bool) error {
