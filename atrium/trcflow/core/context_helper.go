@@ -80,6 +80,7 @@ func (tfmContext *TrcFlowMachineContext) removeCompositeKeyChangedTableEntries(t
 	var changedEntriesQuery string
 
 	changesLock.Lock()
+	defer changesLock.Unlock()
 	changedEntriesQuery = getCompositeChangeIDQuery(tfContext.FlowHeader.SourceAlias, tfContext.ChangeFlowName, indexColumnNames)
 
 	_, _, matrixChangedEntries, err := trcdb.Query(tfmContext.TierceronEngine, changedEntriesQuery, tfContext.QueryLock)
@@ -97,7 +98,6 @@ func (tfmContext *TrcFlowMachineContext) removeCompositeKeyChangedTableEntries(t
 			return nil, err
 		}
 	}
-	changesLock.Unlock()
 	return matrixChangedEntries, nil
 }
 
@@ -283,6 +283,7 @@ func (tfmContext *TrcFlowMachineContext) removeStatisticChangedTableEntries(tcfl
 	indexColumnNamesSlice := indexColumnNames.([]string)
 
 	changesLock.Lock()
+	defer changesLock.Unlock()
 	changedEntriesQuery = getStatisticChangeIDQuery(tfContext.FlowHeader.SourceAlias, tfContext.ChangeFlowName, indexColumnNamesSlice)
 
 	_, _, matrixChangedEntries, err := trcdb.Query(tfmContext.TierceronEngine, changedEntriesQuery, tfContext.QueryLock)
@@ -298,7 +299,6 @@ func (tfmContext *TrcFlowMachineContext) removeStatisticChangedTableEntries(tcfl
 			return nil, err
 		}
 	}
-	changesLock.Unlock()
 	return matrixChangedEntries, nil
 }
 
