@@ -6,7 +6,7 @@ replace github.com/townsendmerino/goinfer => ./third_party/goinfer
 
 replace github.com/townsendmerino/goinfer/cuda => ./third_party/goinfer/cuda
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/townsendmerino/goinfer v0.22.0

@@ -1,6 +1,6 @@
 module github.com/trimble-oss/tierceron/atrium/vestibulum/hive/plugins/trctrcsh
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/charmbracelet/bubbles v0.21.1
