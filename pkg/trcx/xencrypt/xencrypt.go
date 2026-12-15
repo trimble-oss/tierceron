@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/trimble-oss/tierceron/buildopts/xencryptopts"
-	eUtils "github.com/trimble-oss/tierceron/pkg/utils"
 	"github.com/trimble-oss/tierceron/pkg/utils/config"
 	helperkv "github.com/trimble-oss/tierceron/pkg/vaulthelper/kv"
 )
@@ -68,41 +67,51 @@ func loadSecretFromSecretStore(mod *helperkv.Modifier) (map[string]any, error) {
 }
 
 func SetEncryptionSecret(driverConfig *config.DriverConfig) error {
-	encryptionSecretField := "encryptionSecret"
+	_, err := setEncryptionSecret(driverConfig)
+	return err
+}
 
-	if slices.ContainsFunc(driverConfig.Trcxe,
-		func(s string) bool {
-			return driverConfig.NoVault || strings.Contains(s, encryptionSecretField) // Novault requires manual entry of encryptionSecret
-		}) {
+const encryptionSecretField = "encryptionSecret"
+
+func setEncryptionSecret(driverConfig *config.DriverConfig) (*string, error) {
+	if driverConfig.NoVault || slices.ContainsFunc(driverConfig.Trcxe, func(s string) bool {
+		return slices.Contains(strings.Split(s, ","), encryptionSecretField)
+	}) {
 		var input, validateInput string
 		fmt.Fprintf(os.Stderr, "Enter desired value for '%s': \n", encryptionSecretField)
-		fmt.Scanln(&input)
+		if _, err := fmt.Scanln(&input); err != nil {
+			return nil, errors.New("could not read encryption secret")
+		}
 		fmt.Fprintf(os.Stderr, "Re-enter desired value for '%s': \n", encryptionSecretField)
-		fmt.Scanln(&validateInput)
+		if _, err := fmt.Scanln(&validateInput); err != nil {
+			return nil, errors.New("could not read encryption secret confirmation")
+		}
 		if validateInput != input {
-			return errors.New("Entered values for '" + encryptionSecretField + "' do not match, exiting...")
+			return nil, errors.New("Entered values for '" + encryptionSecretField + "' do not match, exiting...")
 		}
 		if setEncryptErr := xencryptopts.BuildOptions.SetEncryptionSecret(input); setEncryptErr != nil {
 			fmt.Fprintf(os.Stderr, "Entering encryptionSecret directly not supported\n")
-			return setEncryptErr
+			return nil, setEncryptErr
 		}
+		return &input, nil
 	} else {
 		tokenName := fmt.Sprintf("config_token_%s", driverConfig.CoreConfig.EnvBasis)
 
 		mod, modErr := helperkv.NewModifierFromCoreConfig(driverConfig.CoreConfig, tokenName, driverConfig.CoreConfig.Env, true)
 		if modErr != nil {
-			eUtils.LogErrorObject(driverConfig.CoreConfig, modErr, false)
+			return nil, modErr
 		}
+		defer mod.Release()
 		mod.Env = strings.Split(driverConfig.CoreConfig.Env, "_")[0]
 		data, readErr := loadSecretFromSecretStore(mod)
 		if readErr != nil {
-			return readErr
+			return nil, readErr
 		}
 		if data == nil {
-			return errors.New("encryption secret could not be found")
+			return nil, errors.New("encryption secret could not be found")
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 func GetEncryptors(secSection map[string]map[string]map[string]string) (map[string]any, error) {
@@ -175,6 +184,29 @@ func FieldReader(encryptedMap map[string]any, secSection map[string]map[string]m
 }
 
 func PromptUserForFields(fields string, encrypted string, encryption map[string]any) (map[string]any, map[string]any, error) {
+	return promptUserForFields(fields, encrypted, encryption, nil)
+}
+
+func UpdateSeedFields(dc *config.DriverConfig, secrets, values map[string]map[string]map[string]string) error {
+	confirmed, err := setEncryptionSecret(dc)
+	if err != nil {
+		return err
+	}
+	encryption, err := GetEncryptors(secrets)
+	if err != nil {
+		return err
+	}
+	if dc.Trcxr {
+		return FieldReader(CreateEncryptedReadMap(dc.Trcxe[1]), secrets, values, encryption)
+	}
+	fields, encrypted, err := promptUserForFields(dc.Trcxe[0], dc.Trcxe[1], encryption, confirmed)
+	if err != nil {
+		return err
+	}
+	return FieldReplacer(fields, encrypted, secrets, values)
+}
+
+func promptUserForFields(fields string, encrypted string, encryption map[string]any, confirmed *string) (map[string]any, map[string]any, error) {
 	fieldMap := map[string]any{}
 	encryptedMap := map[string]any{}
 	// Prompt user for desired value for fields
@@ -184,7 +216,7 @@ func PromptUserForFields(fields string, encrypted string, encryption map[string]
 	encryptedSplit := strings.Split(encrypted, ",")
 
 	for _, field := range fieldSplit {
-		if !strings.Contains(encrypted, field) {
+		if !slices.Contains(encryptedSplit, field) {
 			var input string
 			fmt.Fprintf(os.Stderr, "Enter desired value for '%s': \n", field)
 			fmt.Scanln(&input)
@@ -200,18 +232,24 @@ func PromptUserForFields(fields string, encrypted string, encryption map[string]
 	encryption["salt"] = salt
 	encryption["initial_value"] = iv
 
+	scanner := bufio.NewScanner(os.Stdin)
 	for _, encryptedField := range encryptedSplit {
 		var input string
-		var validateInput string
-		fmt.Fprintf(os.Stderr, "Enter desired value for '%s': \n", encryptedField)
-		scanner := bufio.NewScanner(os.Stdin)
-		scanner.Scan()
-		input = scanner.Text()
-		fmt.Fprintf(os.Stderr, "Re-enter desired value for '%s': \n", encryptedField)
-		scanner.Scan()
-		validateInput = scanner.Text()
-		if validateInput != input {
-			return nil, nil, errors.New("Entered values for '" + encryptedField + "' do not match, exiting...")
+		if encryptedField == encryptionSecretField && confirmed != nil {
+			input = *confirmed
+		} else {
+			fmt.Fprintf(os.Stderr, "Enter desired value for '%s': \n", encryptedField)
+			if !scanner.Scan() {
+				return nil, nil, fmt.Errorf("could not read field %q", encryptedField)
+			}
+			input = scanner.Text()
+			fmt.Fprintf(os.Stderr, "Re-enter desired value for '%s': \n", encryptedField)
+			if !scanner.Scan() {
+				return nil, nil, fmt.Errorf("could not read confirmation for field %q", encryptedField)
+			}
+			if scanner.Text() != input {
+				return nil, nil, errors.New("Entered values for '" + encryptedField + "' do not match, exiting...")
+			}
 		}
 		encryptedInput, encryptError := xencryptopts.BuildOptions.Encrypt(input, encryption)
 		if encryptError != nil {

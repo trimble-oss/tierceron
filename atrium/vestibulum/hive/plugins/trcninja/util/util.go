@@ -8,17 +8,18 @@ import (
 	"time"
 
 	etlcore "github.com/trimble-oss/tierceron/atrium/vestibulum/hive/plugins/trcninja/core"
-	"github.com/trimble-oss/tierceron/atrium/vestibulum/hive/plugins/trcninja/kafkatesting"
+	"github.com/trimble-oss/tierceron/atrium/vestibulum/hive/plugins/trcninja/kafka"
 )
 
-func TestSequenceBundleBuilder(expeditionID string,
+func TestSequenceBundleBuilder(sociiID string,
 	topicSequence [][]string,
-	readerSequence []*kafkatesting.SeededKafkaReader,
+	readerSequence []*kafka.SeededKafkaReader,
 	expectedLogicalKey map[string]interface{},
 	expectedLogicalValue map[string]interface{},
 	successFun func(err error),
-) []*kafkatesting.KafkaTestBundle {
-	kafkaTestSequence := []*kafkatesting.KafkaTestBundle{}
+) []*kafka.KafkaTestBundle {
+
+	kafkaTestSequence := []*kafka.KafkaTestBundle{}
 
 	agnosticExpectedLogicKey := map[string]interface{}{}
 	for key, value := range expectedLogicalKey {
@@ -34,12 +35,12 @@ func TestSequenceBundleBuilder(expeditionID string,
 		agnosticExpectedLogicValue[key] = value
 	}
 
-	baseTestBundle := kafkatesting.KafkaTestBundle{
+	baseTestBundle := kafka.KafkaTestBundle{
 		Name:             "",
 		CompletionStatus: "",
 		Message:          "Failure to find expected message.",
 		ExpectedAvroKey: map[string]interface{}{
-			etlcore.SociiKeyField: expeditionID,
+			etlcore.SociiKeyField: sociiID,
 		},
 		ExpectedLogicalKey: agnosticExpectedLogicKey,
 		ExpectedValue:      agnosticExpectedLogicValue,
@@ -51,7 +52,7 @@ func TestSequenceBundleBuilder(expeditionID string,
 		switch reader.TopicName {
 		case topicSequence[0][0]:
 			rawTestBundle := baseTestBundle
-			rawTestBundle.CompletionStatus = kafkatesting.STATE_RAWTOPIC_ARRIVAL
+			rawTestBundle.CompletionStatus = kafka.STATE_RAWTOPIC_ARRIVAL
 			rawTestBundle.ExpectedLogicalKey = expectedLogicalKey // Reset and prepare for raw
 			switch expectedLogicalKey["EventType"] {
 			case "UPDATED":
@@ -65,7 +66,7 @@ func TestSequenceBundleBuilder(expeditionID string,
 			kafkaTestSequence = append(kafkaTestSequence, &rawTestBundle)
 		case topicSequence[1][0]:
 			agnosticTestBundle := baseTestBundle
-			agnosticTestBundle.CompletionStatus = kafkatesting.STATE_AGNOSTIC_TOPIC_ARRIVAL
+			agnosticTestBundle.CompletionStatus = kafka.STATE_AGNOSTIC_TOPIC_ARRIVAL
 			kafkaTestSequence = append(kafkaTestSequence, &agnosticTestBundle)
 		}
 	}

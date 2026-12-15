@@ -5,13 +5,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/trimble-oss/tierceron-core/v2/buildopts/kernelopts"
 	"github.com/trimble-oss/tierceron-core/v2/buildopts/plugincoreopts"
+	"github.com/trimble-oss/tierceron-core/v2/identity"
 	"github.com/trimble-oss/tierceron-core/v2/prod"
 	"github.com/trimble-oss/tierceron/buildopts/coreopts"
 	"github.com/trimble-oss/tierceron/pkg/oauth"
@@ -113,20 +116,7 @@ func IsRegionSupported(driverConfig *config.DriverConfig, region string) bool {
 		return true
 	}
 
-	switch region {
-	case "US", "dev":
-		if plugincoreopts.BuildOptions.IsPluginHardwired() {
-			region = "west"
-		} else {
-			region = "east"
-		}
-	case "qa":
-		if plugincoreopts.BuildOptions.IsPluginHardwired() {
-			region = "east"
-		} else {
-			region = "west"
-		}
-	}
+	region = plugincoreopts.ResolveRegionAlias(region)
 
 	if len(driverConfig.CoreConfig.Regions) == 0 && strings.HasSuffix(region, coreopts.BuildOptions.GetDefaultRegion()) {
 		driverConfig.CoreConfig.Log.Printf("No regions specified in config, using default region: %s", region)
@@ -237,7 +227,7 @@ func GetSetEnvContext(env string, envContext string) (string, string, error) {
 // roleName parameter allows specifying which role to authenticate (e.g., "trcshhivez" or "trcshunrestricted")
 // forceLoginPrompt: if true, adds prompt=login to force authentication even if browser has session
 // Returns: (roleID, secretID, vaultAddress, error)
-func oauthKernelZAuth(driverConfig *config.DriverConfig, kzConfig *kernelZConfig, roleName string, forceLoginPrompt bool) (string, string, string, error) {
+func oauthKernelZAuth(driverConfig *config.DriverConfig, kzConfig *kernelZConfig, roleName string, forceLoginPrompt bool, requestContexts ...context.Context) (string, string, string, error) {
 	// Check if OAuth configuration is present
 	if kzConfig.OAuthDiscoveryURL == "" || kzConfig.OAuthClientID == "" {
 		return "", "", "", fmt.Errorf("OAuth configuration incomplete in config.yml - need oauth_discovery_url and oauth_client_id")
@@ -299,14 +289,26 @@ func oauthKernelZAuth(driverConfig *config.DriverConfig, kzConfig *kernelZConfig
 
 	// Perform OAuth login and get AppRole credentials
 	// Use a context with timeout to prevent hanging
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	parent := context.Background()
+	if len(requestContexts) > 0 && requestContexts[0] != nil {
+		parent = requestContexts[0]
+	}
+	ctx, cancel := context.WithTimeout(parent, 5*time.Minute)
 	defer cancel()
 
-	roleID, secretID, _, err := vault.GetAppRoleCredentialsWithOAuth(ctx, oauthConfig, targetRole)
+	roleID, secretID, userIdentity, err := vault.GetAppRoleCredentialsWithOAuth(ctx, oauthConfig, targetRole)
 	if err != nil {
 		// Return simple error message without verbose HTTP details
 		fmt.Fprintf(os.Stdout, "Authentication failed\n")
 		return "", "", "", fmt.Errorf("authentication failed")
+	}
+	if targetRole == "trcshunrestricted" {
+		if userIdentity == nil || userIdentity.IDToken == "" {
+			return "", "", "", fmt.Errorf("authentication returned no user identity")
+		}
+		if err := driverConfig.CoreConfig.TokenCache.AddToken(identity.OIDCIDTokenCacheKey, &userIdentity.IDToken); err != nil {
+			return "", "", "", err
+		}
 	}
 
 	fmt.Fprintf(os.Stdout, "=== Authentication Successful ===\n")
@@ -327,7 +329,7 @@ func oauthKernelZAuth(driverConfig *config.DriverConfig, kzConfig *kernelZConfig
 // This can be called at any point to get credentials for a different role (e.g., unrestricted write access)
 // forceLoginPrompt: if true, adds prompt=login to force authentication even if browser has session
 // alwaysReauth: if true, skips cache and always performs fresh authentication (used for initial shell startup)
-func KernelZOAuthForRole(driverConfig *config.DriverConfig, roleName string, forceLoginPrompt bool, alwaysReauth bool) error {
+func KernelZOAuthForRole(driverConfig *config.DriverConfig, roleName string, forceLoginPrompt bool, alwaysReauth bool, requestContexts ...context.Context) error {
 	if kernelopts.BuildOptions == nil || !kernelopts.BuildOptions.IsKernelZ() {
 		return fmt.Errorf("KernelZ OAuth is only available in KernelZ builds")
 	}
@@ -347,11 +349,15 @@ func KernelZOAuthForRole(driverConfig *config.DriverConfig, roleName string, for
 	// Skip cache check if alwaysReauth is true (initial shell startup must always prompt)
 	if !alwaysReauth {
 		existingCreds := driverConfig.CoreConfig.TokenCache.GetRole(cacheKey)
-		if existingCreds != nil && len(*existingCreds) == 2 && (*existingCreds)[0] != "" && (*existingCreds)[1] != "" {
+		identityReady := targetRole != "trcshunrestricted"
+		if token := driverConfig.CoreConfig.TokenCache.GetToken(identity.OIDCIDTokenCacheKey); targetRole == "trcshunrestricted" && token != nil {
+			claims, err := oauth.ParseIDToken(*token)
+			identityReady = err == nil && claims.ExpiresAt > time.Now().Unix()
+		}
+		if identityReady && existingCreds != nil && len(*existingCreds) == 2 && (*existingCreds)[0] != "" && (*existingCreds)[1] != "" {
 			fmt.Fprintf(os.Stderr, "Using existing credentials from cache for role\n")
 			// Also ensure "hivekernel" points to these credentials for backward compatibility
-			driverConfig.CoreConfig.TokenCache.AddRole("hivekernel", existingCreds)
-			return nil
+			return driverConfig.CoreConfig.TokenCache.AddRole("hivekernel", existingCreds)
 		}
 	}
 
@@ -366,7 +372,13 @@ func KernelZOAuthForRole(driverConfig *config.DriverConfig, roleName string, for
 	}
 
 	// Perform OAuth authentication for the specified role
-	roleID, secretID, vaultHost, oauthErr := oauthKernelZAuth(driverConfig, kzConfig, roleName, forceLoginPrompt)
+	publishedIdentity := false
+	defer func() {
+		if targetRole == "trcshunrestricted" && !publishedIdentity {
+			driverConfig.CoreConfig.TokenCache.RemoveToken(identity.OIDCIDTokenCacheKey)
+		}
+	}()
+	roleID, secretID, vaultHost, oauthErr := oauthKernelZAuth(driverConfig, kzConfig, roleName, forceLoginPrompt, requestContexts...)
 	if oauthErr != nil {
 		// Return simple error without extra wrapping
 		return oauthErr
@@ -377,16 +389,21 @@ func KernelZOAuthForRole(driverConfig *config.DriverConfig, roleName string, for
 	// Generic "hivekernel" key maintains backward compatibility with existing code
 	// Also store under bare role name for authorization checks
 	appRoleSecret := []string{roleID, secretID}
-	driverConfig.CoreConfig.TokenCache.AddRole(cacheKey, &appRoleSecret)
-	driverConfig.CoreConfig.TokenCache.AddRole("hivekernel", &appRoleSecret)
-	driverConfig.CoreConfig.TokenCache.AddRole(targetRole, &appRoleSecret)
+	for _, key := range []string{cacheKey, "hivekernel", targetRole} {
+		if err := driverConfig.CoreConfig.TokenCache.AddRole(key, &appRoleSecret); err != nil {
+			return err
+		}
+	}
 
 	// Update vault address if needed
 	if vaultHost != "" {
-		driverConfig.CoreConfig.TokenCache.SetVaultAddress(&vaultHost)
+		if err := driverConfig.CoreConfig.TokenCache.SetVaultAddress(&vaultHost); err != nil {
+			return err
+		}
 	}
 
 	fmt.Fprintf(os.Stderr, "Successfully authenticated for role: %s\n", targetRole)
+	publishedIdentity = true
 	return nil
 }
 
@@ -455,12 +472,16 @@ func AutoAuth(driverConfig *config.DriverConfig,
 				(*appRoleSecret)[1] = secretID
 
 				// Update token cache with hivekernel key (OAuth retrieved trcshhivez role)
-				driverConfig.CoreConfig.TokenCache.AddRole(hivekernelRole, appRoleSecret)
+				if err := driverConfig.CoreConfig.TokenCache.AddRole(hivekernelRole, appRoleSecret); err != nil {
+					return err
+				}
 
 				// Set vault address
 				if vaultHost != "" {
 					addrPtr = &vaultHost
-					driverConfig.CoreConfig.TokenCache.SetVaultAddress(&vaultHost)
+					if err := driverConfig.CoreConfig.TokenCache.SetVaultAddress(&vaultHost); err != nil {
+						return err
+					}
 				}
 
 				LogInfo(driverConfig.CoreConfig, "Using trcshhivez AppRole stored as hivekernel\n")
@@ -479,12 +500,13 @@ func AutoAuth(driverConfig *config.DriverConfig,
 		}
 		tokenPtr = *tokenProvidedPtr
 		// Make thebig assumption here.
-		driverConfig.CoreConfig.TokenCache.AddToken(*wantedTokenNamePtr, tokenPtr)
+		if err := driverConfig.CoreConfig.TokenCache.AddToken(*wantedTokenNamePtr, tokenPtr); err != nil {
+			return err
+		}
 	} else if driverConfig.CoreConfig.IsEditor &&
 		RefContains(driverConfig.CoreConfig.CurrentTokenNamePtr, "unrestricted") {
 		tokenPtr = driverConfig.CoreConfig.TokenCache.GetToken(*driverConfig.CoreConfig.CurrentTokenNamePtr)
-		driverConfig.CoreConfig.TokenCache.AddToken(*wantedTokenNamePtr, tokenPtr)
-		return nil
+		return driverConfig.CoreConfig.TokenCache.AddToken(*wantedTokenNamePtr, tokenPtr)
 	}
 
 	if RefLength(tokenPtr) != 0 &&
@@ -540,11 +562,34 @@ func AutoAuth(driverConfig *config.DriverConfig,
 		}
 	} else {
 		if driverConfig == nil || driverConfig.CoreConfig == nil || !driverConfig.CoreConfig.IsEditor {
-			LogInfo(driverConfig.CoreConfig, fmt.Sprintf("No override auth connecting to vault @ %s (IsShell=%v)\n", *addrPtr, driverConfig.CoreConfig.IsShell))
+			if kernelopts.BuildOptions != nil && kernelopts.BuildOptions.IsKernel() {
+				LogInfo(driverConfig.CoreConfig, "No override auth connecting to vault\n")
+			} else {
+				LogInfo(driverConfig.CoreConfig, fmt.Sprintf("No override auth connecting to vault @ %s (IsShell=%v)\n", *addrPtr, driverConfig.CoreConfig.IsShell))
+			}
 		} else {
 			LogInfo(driverConfig.CoreConfig, fmt.Sprintf("AutoAuth: Creating vault connection to %s\n", *addrPtr))
 		}
+		retries := 0
+		retryableNewVaultError := func(err error) bool {
+			if errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) {
+				return true
+			}
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				return true
+			}
+			if errors.Is(err, io.EOF) || strings.Contains(err.Error(), "EOF") {
+				return true
+			}
+			return false
+		}
+	retryNewVault:
 		v, err = sys.NewVault(driverConfig.CoreConfig.Insecure, addrPtr, *envPtr, false, ping, false, driverConfig.CoreConfig.Log)
+		if err != nil && retries < 3 && retryableNewVaultError(err) {
+			retries = retries + 1
+			goto retryNewVault
+		}
 
 		if v != nil {
 			defer v.Close()
@@ -695,11 +740,11 @@ func AutoAuth(driverConfig *config.DriverConfig,
 			mod.Env = "rattan"
 		}
 		LogInfo(driverConfig.CoreConfig, "AutoAuth: obtaining access\n")
-		token, err := mod.ReadValue("super-secrets/tokens", *wantedTokenNamePtr)
+		token, err := mod.ReadAutoAuthToken(*wantedTokenNamePtr)
 		if err != nil {
-			if strings.Contains(err.Error(), "permission denied") {
+			if errors.Is(err, helperkv.ErrAutoAuthTokenDenied) || strings.Contains(err.Error(), "permission denied") {
 				mod.Env = "sugarcane"
-				sugarToken, sugarErr := mod.ReadValue("super-secrets/tokens", *wantedTokenNamePtr+"_protected")
+				sugarToken, sugarErr := mod.ReadAutoAuthToken(*wantedTokenNamePtr + "_protected")
 				if sugarErr != nil {
 					return err
 				}
@@ -710,7 +755,9 @@ func AutoAuth(driverConfig *config.DriverConfig,
 		}
 		tokenPtr = &token
 		driverConfig.CoreConfig.CurrentTokenNamePtr = wantedTokenNamePtr
-		driverConfig.CoreConfig.TokenCache.AddToken(*wantedTokenNamePtr, tokenPtr)
+		if err := driverConfig.CoreConfig.TokenCache.AddToken(*wantedTokenNamePtr, tokenPtr); err != nil {
+			return err
+		}
 		if tokenProvidedPtr != nil {
 			*tokenProvidedPtr = tokenPtr
 		}
@@ -875,8 +922,19 @@ func cmdAutoAuthHelper(appRoleSecret *[]string, IsApproleEmpty bool, tokenPtr *s
 			if !override {
 				if len(approleID) > 0 && len(secretID) > 0 {
 					role := []string{approleID, secretID}
-					driverConfig.CoreConfig.TokenCache.AddRole("bamboo", &role)
+					if err := driverConfig.CoreConfig.TokenCache.AddRole("bamboo", &role); err != nil {
+						return nil, false, nil, err
+					}
 				}
+			}
+		}
+	} else {
+		if v != nil && *v == nil {
+			if envPtr != nil {
+				LogInfo(driverConfig.CoreConfig, fmt.Sprintf("Auth connecting to vault @ %s\n", *addrPtr))
+				*v, err = sys.NewVault(driverConfig.CoreConfig.Insecure, addrPtr, *envPtr, false, ping, false, driverConfig.CoreConfig.Log)
+			} else {
+				return nil, false, nil, errors.New("envPtr is nil")
 			}
 		}
 	}
@@ -907,7 +965,9 @@ func ReadAuthParts(driverConfig *config.DriverConfig,
 				return false, "", configErr
 			}
 			if RefLength(driverConfig.CoreConfig.TokenCache.VaultAddressPtr) == 0 {
-				driverConfig.CoreConfig.TokenCache.SetVaultAddress(&c.VaultHost)
+				if err := driverConfig.CoreConfig.TokenCache.SetVaultAddress(&c.VaultHost); err != nil {
+					return false, "", err
+				}
 			}
 
 			if readAuthParts {
@@ -916,7 +976,9 @@ func ReadAuthParts(driverConfig *config.DriverConfig,
 					role := []string{c.ApproleID, c.SecretID}
 					bambooRole := "bamboo"
 					driverConfig.CoreConfig.CurrentRoleEntityPtr = &bambooRole
-					driverConfig.CoreConfig.TokenCache.AddRole(bambooRole, &role)
+					if err := driverConfig.CoreConfig.TokenCache.AddRole(bambooRole, &role); err != nil {
+						return false, "", err
+					}
 				}
 			}
 		} else {

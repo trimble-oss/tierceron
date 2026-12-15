@@ -60,10 +60,23 @@ type TrcFlowContext struct {
 	ReadOnly                bool
 	DataFlowStatistic       FakeDFStat
 	FlowChatMsgReceiverChan *chan *tccore.ChatMsg // Channel for receiving flow messages
+	pullOnceMu              sync.Mutex            // Mutual exclusion between sync and async pull paths
+	persistenceMu           sync.Mutex            // Serializes background and explicit persistence
+	skipVaultWrites         bool
 	Logger                  *log.Logger
 }
 
 var _ flowcore.FlowContext = (*TrcFlowContext)(nil)
+
+func (tfContext *TrcFlowContext) IsBackingStoreReadOnly() bool {
+	return tfContext.ReadOnly
+}
+
+func (tfContext *TrcFlowContext) DisableBackingStoreWrites() {
+	tfContext.persistenceMu.Lock()
+	defer tfContext.persistenceMu.Unlock()
+	tfContext.skipVaultWrites = true
+}
 
 func (tfContext *TrcFlowContext) IsInit() bool {
 	return tfContext.Init
@@ -125,7 +138,9 @@ func (tfContext *TrcFlowContext) NotifyFlowComponentNeedsRestart() {
 	}
 	// When state is set to 0, set state to 1 to trigger reload.
 	if tfContext.GetFlowStateState() != 3 {
+		tfContext.FlowLoadedNotifyChan.Clear()
 		tfContext.PushState("flowStateReceiver", tfContext.NewFlowStateUpdate("1", tfContext.GetFlowSyncMode()))
+		tfContext.WaitFlowLoaded()
 	}
 }
 
@@ -196,6 +211,22 @@ func (tfContext *TrcFlowContext) SetFlowSyncMode(syncMode string) {
 	tfContext.FlowStateLock.Lock()
 	defer tfContext.FlowStateLock.Unlock()
 	tfContext.FlowState.SyncMode = syncMode
+}
+
+func (tfContext *TrcFlowContext) SetFlowSyncFilter(syncFilter string) {
+	tfContext.FlowStateLock.Lock()
+	defer tfContext.FlowStateLock.Unlock()
+	tfContext.FlowState.SyncFilter = syncFilter
+}
+
+func (tfContext *TrcFlowContext) GetPullOnceMu() *sync.Mutex {
+	return &tfContext.pullOnceMu
+}
+
+// GetPersistenceMu allows flow extensions to serialize explicit storage work
+// with background persistence without embedding storage schemas in the kernel.
+func (tfContext *TrcFlowContext) GetPersistenceMu() *sync.Mutex {
+	return &tfContext.persistenceMu
 }
 
 func (tfContext *TrcFlowContext) GetLastRefreshedTime() string {

@@ -1,6 +1,7 @@
 # Vault connection
 vault_addr: {{ .vault_addr }}
 agent_env: {{ .agent_env }}
+trcdb_mode: {{or .trcdb_mode "full"}}
 deployments: {{ .deployments }}
 region: {{ .region }}
 

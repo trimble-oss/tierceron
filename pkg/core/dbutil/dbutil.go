@@ -3,6 +3,7 @@ package dbutil
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"database/sql"
 	"errors"
 	"net"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/trimble-oss/tierceron-core/v2/buildopts/kernelopts"
+	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig/cache"
 	"github.com/trimble-oss/tierceron-core/v2/prod"
 	"github.com/trimble-oss/tierceron/pkg/capauth"
 	certutil "github.com/trimble-oss/tierceron/pkg/core/util/cert"
@@ -37,7 +39,7 @@ func OpenDirectConnection(driverConfig *config.DriverConfig,
 	var tlsConfig *tls.Config
 
 	if goMod != nil && (kernelopts.BuildOptions.IsKernel() || !prod.IsProd()) {
-		var clientCertBytes []byte
+		var clientCertBytes *[]byte
 		var clientCertPath string
 		switch driver {
 		case "mysql", "mariadb":
@@ -52,15 +54,74 @@ func OpenDirectConnection(driverConfig *config.DriverConfig,
 		default:
 			return nil, errors.New("unsupported driver for TLS")
 		}
-		clientCertBytes, err = certutil.LoadCertComponent(driverConfig,
-			goMod,
-			clientCertPath)
-		if err != nil {
+		goMod.Reset()
+
+		coreCopy := *driverConfig.CoreConfig
+		driverConfigCopy := *driverConfig
+		driverConfigCopy.CoreConfig = &coreCopy
+		clientCertBytes, err = certutil.AddToCache(clientCertPath,
+			&driverConfigCopy,
+			goMod)
+		if err != nil || clientCertBytes == nil {
+			if err == nil {
+				err = errors.New("clientCertBytes is nil")
+			}
 			return nil, err
 		}
-		tlsConfig, err = trctls.GetTlsConfigFromCertBytes(clientCertBytes)
+		driverConfig.CoreConfig.CertCache = driverConfigCopy.CoreConfig.CertCache
+		rootCertPool := x509.NewCertPool()
+		if len(*clientCertBytes) == 0 {
+			return nil, errors.New("client certificate bytes are empty")
+		}
+		if ok := rootCertPool.AppendCertsFromPEM(*clientCertBytes); !ok {
+			return nil, errors.New("couldn't append certs to root")
+		}
+
+		tlsConfig = &tls.Config{
+			RootCAs:                     rootCertPool,
+			MinVersion:                  tls.VersionTLS12,
+			DynamicRecordSizingDisabled: true,
+			CipherSuites: []uint16{
+				tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+				tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+			},
+		}
 	} else {
-		tlsConfig, err = trctls.GetTlsConfig(certName)
+		cacheKey := certName
+		if cacheKey == "" {
+			cacheKey = trctls.ServCert
+		}
+		var certBytes []byte
+		if driverConfig.CoreConfig.CertCache != nil {
+			if cv, ok := driverConfig.CoreConfig.CertCache.Get(cacheKey); ok && cv != nil && cv.CertBytes != nil {
+				certBytes = *cv.CertBytes
+			}
+		}
+		if certBytes == nil {
+			certBytes, err = trctls.ReadServerCert(certName)
+			if err == nil && driverConfig.CoreConfig.CertCache != nil {
+				driverConfig.CoreConfig.CertCache.Set(cacheKey, &cache.CertValue{CertBytes: &certBytes})
+			}
+		}
+		if err == nil {
+			rootCertPool := x509.NewCertPool()
+			if len(certBytes) == 0 {
+				return nil, errors.New("client certificate bytes are empty")
+			}
+			if ok := rootCertPool.AppendCertsFromPEM(certBytes); !ok {
+				return nil, errors.New("couldn't append certs to root")
+			}
+
+			tlsConfig = &tls.Config{
+				RootCAs:                     rootCertPool,
+				MinVersion:                  tls.VersionTLS12,
+				DynamicRecordSizingDisabled: true,
+				CipherSuites: []uint16{
+					tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+					tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+				},
+			}
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -110,9 +171,9 @@ func OpenDirectConnection(driverConfig *config.DriverConfig,
 			port = "1433"
 		}
 		if net.ParseIP(server) == nil {
-			conn, err = dburl.Open(driver + "://" + username + ":" + password + "@" + server + ":" + port + "/" + dbname + "?tls=tiercerontls")
+			conn, err = dburl.Open(driver + "://" + username + ":" + password + "@" + server + ":" + port + "/" + dbname + "?tls=tiercerontls&encrypt=true")
 		} else {
-			conn, err = dburl.Open(driver + "://" + username + ":" + password + "@" + server + ":" + port + "/" + dbname + "?tls=skip-verify")
+			conn, err = dburl.Open(driver + "://" + username + ":" + password + "@" + server + ":" + port + "/" + dbname + "?tls=skip-verify&encrypt=true")
 		}
 	}
 
