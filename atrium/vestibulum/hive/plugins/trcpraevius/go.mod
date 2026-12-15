@@ -1,6 +1,6 @@
 module github.com/trimble-oss/tierceron/atrium/vestibulum/hive/plugins/trcpraevius
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/trimble-oss/tierceron-core/v2 v2.13.1

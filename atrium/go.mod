@@ -1,6 +1,6 @@
 module github.com/trimble-oss/tierceron/atrium
 
-go 1.27.4
+go 1.27.5
 
 require (
 	fyne.io/fyne/v2 v2.5.2

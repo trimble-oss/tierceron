@@ -1,6 +1,6 @@
 module github.com/trimble-oss/tierceron/atrium/vestibulum/hive/plugins/trcfenestra
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/g3n/engine v0.2.0

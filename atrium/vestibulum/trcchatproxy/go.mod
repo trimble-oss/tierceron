@@ -1,6 +1,6 @@
 module github.com/trimble-oss/tierceron/atrium/vestibulum/trcchatproxy
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/trimble-oss/tierceron v1.62.2
