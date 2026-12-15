@@ -1,8 +1,10 @@
 package main
 
 import (
+	"crypto/tls"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"strings"
 
@@ -18,6 +20,7 @@ import (
 	"github.com/trimble-oss/tierceron/buildopts/cursoropts"
 	"github.com/trimble-oss/tierceron/buildopts/deployopts"
 	"github.com/trimble-oss/tierceron/buildopts/harbingeropts"
+	"github.com/trimble-oss/tierceron/buildopts/memprotectopts"
 	"github.com/trimble-oss/tierceron/buildopts/saltyopts"
 	"github.com/trimble-oss/tierceron/buildopts/tcopts"
 	"github.com/trimble-oss/tierceron/buildopts/xencryptopts"
@@ -27,7 +30,6 @@ import (
 
 	"github.com/hashicorp/vault/api"
 	"github.com/hashicorp/vault/sdk/plugin"
-	"golang.org/x/sys/unix"
 )
 
 var logger *log.Logger
@@ -35,10 +37,9 @@ var logger *log.Logger
 func main() {
 	executableName := os.Args[0]
 	if memonly.IsMemonly() {
-		mLockErr := unix.Mlockall(unix.MCL_CURRENT | unix.MCL_FUTURE)
-		if mLockErr != nil {
-			fmt.Fprintln(os.Stderr, mLockErr)
-			os.Exit(-1)
+		if err := memprotectopts.MemProtectInit(nil); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
 		}
 	}
 	buildopts.NewOptionsBuilder(buildopts.LoadOptions())
@@ -98,10 +99,32 @@ func main() {
 	tlsConfig := apiClientMeta.GetTLSConfig()
 	tlsProviderFunc := api.VaultPluginTLSProvider(tlsConfig)
 
+	// Enforce FIPS 140-3 by wrapping provider to enforce MinVersion
+	tlsProviderOverrideFunc := func() (*tls.Config, error) {
+		// Patch http.DefaultClient to enforce FIPS during token unwrap
+		if transport, ok := http.DefaultClient.Transport.(*http.Transport); ok {
+			if transport.TLSClientConfig == nil {
+				transport.TLSClientConfig = &tls.Config{}
+			}
+			transport.TLSClientConfig.MinVersion = tls.VersionTLS12
+		}
+		if tlsProviderFunc == nil {
+			return nil, nil
+		}
+		cfg, err := tlsProviderFunc()
+		if err != nil {
+			return nil, err
+		}
+		if cfg != nil {
+			cfg.MinVersion = tls.VersionTLS12
+		}
+		return cfg, nil
+	}
+
 	pluginName := cursoropts.BuildOptions.GetPluginName(true)
 
 	logger.Print("Starting server...")
-	err := plugin.Serve(cursorlib.GetCursorPluginOpts(pluginName, tlsProviderFunc))
+	err := plugin.Serve(cursorlib.GetCursorPluginOpts(pluginName, tlsProviderOverrideFunc))
 	if err != nil {
 		logger.Fatal("Plugin shutting down")
 	}

@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	cmap "github.com/orcaman/concurrent-map/v2"
 	"github.com/pavlo-v-chernykh/keystore-go/v4"
 	"github.com/trimble-oss/tierceron-core/v2/trcshfs/trcshio"
 	"github.com/trimble-oss/tierceron/buildopts/coreopts"
@@ -25,7 +26,7 @@ type ResultData struct {
 }
 
 type ConfigContext struct {
-	ResultMap            map[string]*string
+	ResultMap            cmap.ConcurrentMap[string, *string]
 	EnvSlice             []string
 	ProjectSectionsSlice []string
 	ResultChannel        chan *ResultData
@@ -33,7 +34,6 @@ type ConfigContext struct {
 	DiffFileCount        int32
 	EnvLength            int
 	ConfigWg             sync.WaitGroup
-	Mutex                *sync.Mutex
 }
 
 func (cfgContext *ConfigContext) SetDiffFileCount(cnt int) {
@@ -90,6 +90,7 @@ type DriverConfig struct {
 	// KeyStore Output tooling
 	KeyStore         *keystore.KeyStore
 	KeystorePassword string
+	KeystoreService  string // Service name used to look up trustStorePassword from super-secrets.
 	WantKeystore     string // If provided and non nil, pem files will be put into a java compatible keystore.
 
 	// Diff tooling

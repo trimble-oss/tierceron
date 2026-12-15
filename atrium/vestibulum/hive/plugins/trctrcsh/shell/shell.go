@@ -553,6 +553,13 @@ func (m *ShellModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 	}
 
+	if submission, ok := msg.(testr.CommandSubmitMsg); ok {
+		m.editorModel = nil
+		return m, func() tea.Msg {
+			return m.executeTalkctlCommand(submission.Args)
+		}
+	}
+
 	// Handle editor close messages first
 	if _, ok := msg.(testr.EditorCloseMsg); ok {
 		// Editor requested to close - follow same pattern as commandResultMsg
@@ -1310,6 +1317,12 @@ func (m *ShellModel) findMatches(dir, prefix string) []string {
 func (m *ShellModel) executeCommandAsync(cmd string) tea.Cmd {
 	trimmedCmd := strings.TrimSpace(cmd)
 	parts := strings.Fields(trimmedCmd)
+	if len(parts) > 0 {
+		switch strings.ToLower(parts[0]) {
+		case "@trcshtalk", "@talkctl", "talkctl":
+			return func() tea.Msg { return m.executeTalkctlCommand(parts[1:]) }
+		}
+	}
 
 	// Check if this is a tconfig command with -ofs flag (directory picker)
 	if len(parts) > 0 && parts[0] == "tconfig" {
@@ -1667,6 +1680,7 @@ func (m *ShellModel) executeCommand(cmd string) ([]string, bool) {
 			output = append(output, "")
 			output = append(output, "Elevated mode activated. Additional commands available:")
 			output = append(output, "  tinit    - Run trcinit commands (write access)")
+			output = append(output, "  @talkctl - Send a privileged command through the TrcshTalk hub")
 			output = append(output, "  tv       - List/read/patch secret store values")
 			output = append(output, "  tx       - Run trcx commands (write access)")
 			output = append(output, "Type 'exit' to return to normal mode.")
@@ -1732,6 +1746,22 @@ func (m *ShellModel) executeCommand(cmd string) ([]string, bool) {
 			}
 		}
 
+	case "tf":
+		if m.chatSenderChan == nil || *m.chatSenderChan == nil {
+			output = append(output, errorStyle.Render("Error: chat channel not available"))
+			break
+		}
+		if len(args) != 0 {
+			output = append(output, "Usage: tf")
+			break
+		}
+		response := CallTrcshCmd(m.chatSenderChan, "tf", args, "fenestra")
+		if response == "" {
+			output = append(output, errorStyle.Render("Error: timeout waiting for Fenestra"))
+		} else {
+			output = append(output, strings.Split(strings.TrimSpace(response), "\n")...)
+		}
+
 	case "tconfig":
 		if m.chatSenderChan == nil {
 			output = append(output, errorStyle.Render("Error: chat channel not available"))
@@ -1789,11 +1819,13 @@ func (m *ShellModel) executeCommand(cmd string) ([]string, bool) {
 		output = append(output, "  rosea    - Edit files with rosea editor")
 		output = append(output, "  tsub     - Run trcsub commands")
 		output = append(output, "  tconfig  - Run trcconfig commands")
+		output = append(output, "  tf       - Open Fenestra's g3n environment spirals (dev, QA)")
 		output = append(output, "  tx       - Run trcx commands")
 		if !m.elevatedMode {
 			output = append(output, "  su       - Obtain elevated access for write operations")
 		} else {
 			output = append(output, "  tinit    - Run trcinit commands (elevated mode only)")
+			output = append(output, "  @talkctl - Send a privileged command through the TrcshTalk hub")
 			output = append(output, "  tv       - List/read/patch secret store values (tv list|get|patch <path> ...)")
 			// output = append(output, "  tpub     - Run trcpub commands (elevated mode only)")
 		}
@@ -1898,13 +1930,13 @@ func (m *ShellModel) printTree(path string, prefix string) ([]string, int, int, 
 var globalShellModel *ShellModel
 
 // CallTrcshCmd sends a command to trcshcmd and waits for the response
-func CallTrcshCmd(chatSenderChan *chan *tccore.ChatMsg, cmdType string, args []string) string {
+func CallTrcshCmd(chatSenderChan *chan *tccore.ChatMsg, cmdType string, args []string, target ...string) string {
 	id := fmt.Sprintf("%s-%d", cmdType, time.Now().UnixNano())
 	responseChan := make(chan string, 1)
 
 	// Register hook for response
 	GetChatMsgHooks().Set(id, func(msg *tccore.ChatMsg) bool {
-		if msg.RoutingId != nil && *msg.RoutingId == id {
+		if msg != nil && msg.RoutingId != nil && *msg.RoutingId == id {
 			if msg.Response != nil {
 				go func() {
 					responseChan <- *msg.Response
@@ -1921,9 +1953,13 @@ func CallTrcshCmd(chatSenderChan *chan *tccore.ChatMsg, cmdType string, args []s
 
 	// Send request
 	pluginName := "trcsh"
+	destination := "trcshcmd"
+	if len(target) > 0 {
+		destination = target[0]
+	}
 	msg := &tccore.ChatMsg{
 		Name:         &pluginName,
-		Query:        &[]string{"trcshcmd"},
+		Query:        &[]string{destination},
 		ChatId:       &cmdType,
 		RoutingId:    &id,
 		HookResponse: args,

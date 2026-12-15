@@ -3,9 +3,7 @@ package capauth
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/x509"
 	"encoding/hex"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"log"
@@ -13,11 +11,11 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/trimble-oss/tierceron-core/v2/buildopts/kernelopts"
 	"github.com/trimble-oss/tierceron-core/v2/buildopts/memprotectopts"
-	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig/cache"
 	prod "github.com/trimble-oss/tierceron-core/v2/prod"
 	"github.com/trimble-oss/tierceron-hat/cap"
 	"github.com/trimble-oss/tierceron-hat/cap/tap"
@@ -25,12 +23,14 @@ import (
 	"github.com/trimble-oss/tierceron/buildopts/coreopts"
 	"github.com/trimble-oss/tierceron/buildopts/cursoropts"
 	"github.com/trimble-oss/tierceron/buildopts/saltyopts"
+	certutil "github.com/trimble-oss/tierceron/pkg/core/util/cert"
 	"github.com/trimble-oss/tierceron/pkg/tls"
 	eUtils "github.com/trimble-oss/tierceron/pkg/utils"
 	"github.com/trimble-oss/tierceron/pkg/utils/config"
 	helperkv "github.com/trimble-oss/tierceron/pkg/vaulthelper/kv"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/status"
 )
 
@@ -42,6 +42,9 @@ type AgentConfigs struct {
 	Deployments     *string
 	Env             *string
 	Drone           *bool
+	cachedCreds     credentials.TransportCredentials
+	cachedCredsErr  error
+	credsOnce       sync.Once
 }
 
 type TrcshDriverConfig struct {
@@ -54,6 +57,91 @@ type TrcshDriverConfig struct {
 var letterRunes = []rune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
 
 var gTrcHatSecretsPort string = ""
+
+const (
+	featherRootCertTemplatePath     = "Common/serviceclientcert.pem.mf.tmpl"
+	featherListenerCertTemplatePath = "Common/servicecert.crt.mf.tmpl"
+	featherListenerKeyTemplatePath  = "Common/servicekey.key.mf.tmpl"
+)
+
+func LoadFeatherTLSConfig(driverConfig *config.DriverConfig, mod *helperkv.Modifier, serverName string, logger *log.Logger) (*cap.FeatherTLSConfig, error) {
+	if mod == nil {
+		return nil, errors.New("missing vault modifier for feather TLS")
+	}
+	rootCertPath := featherRootCertTemplatePath
+	if prod.IsProd() {
+		rootCertPath = "Common/serviceclientcert.pem.mf.tmpl"
+	}
+	mod.Reset()
+
+	rootCertBytes, err := certutil.AddToCache(rootCertPath, driverConfig, mod)
+	if err != nil {
+		return nil, err
+	}
+
+	tlsConfig := cap.NewFeatherPEMTLSConfig(nil, nil, rootCertBytes)
+	if tlsConfig != nil && len(serverName) > 0 {
+		tlsConfig.ServerName = &serverName
+	}
+	return tlsConfig, nil
+}
+
+func LoadFeatherServerTLSMaterial(driverConfig *config.DriverConfig, mod *helperkv.Modifier, serverName string, logger *log.Logger) (*cap.FeatherTLSConfig, credentials.TransportCredentials, *config.DriverConfig, error) {
+	if mod == nil {
+		return nil, nil, nil, errors.New("missing vault modifier for feather TLS")
+	}
+	listenerCertPath := featherListenerCertTemplatePath
+	listenerKeyPath := featherListenerKeyTemplatePath
+	rootCertPath := featherRootCertTemplatePath
+	if prod.IsProd() {
+		listenerCertPath = "Common/servicecert.crt.mf.tmpl"
+		listenerKeyPath = "Common/servicekey.key.mf.tmpl"
+		rootCertPath = "Common/serviceclientcert.pem.mf.tmpl"
+	}
+	mod.Reset()
+	listenerCertBytes, err := certutil.AddToCache(listenerCertPath, driverConfig, mod)
+	if err != nil || listenerCertBytes == nil || len(*listenerCertBytes) == 0 {
+		if err == nil {
+			err = errors.New("missing listener cert bytes for feather TLS")
+		}
+		return nil, nil, nil, err
+	}
+	listenerKeyBytes, err := certutil.AddToCache(listenerKeyPath, driverConfig, mod)
+	if err != nil || listenerKeyBytes == nil || len(*listenerKeyBytes) == 0 {
+		if err == nil {
+			err = errors.New("missing listener key bytes for feather TLS")
+		}
+		return nil, nil, nil, err
+	}
+	rootCertBytes, err := certutil.AddToCache(rootCertPath, driverConfig, mod)
+	if err != nil || rootCertBytes == nil || len(*rootCertBytes) == 0 {
+		if err == nil {
+			err = errors.New("missing root cert bytes for feather TLS")
+		}
+		return nil, nil, nil, err
+	}
+
+	featherTLSConfig := cap.NewFeatherPEMTLSConfig(listenerCertBytes, listenerKeyBytes, rootCertBytes)
+	if featherTLSConfig != nil && len(serverName) > 0 {
+		featherTLSConfig.ServerName = &serverName
+	}
+	tapCredentials, err := tls.GetServerCredentialsFromPEM(*listenerCertBytes, *listenerKeyBytes, false)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return featherTLSConfig, tapCredentials, driverConfig, nil
+}
+
+func getTransportCredentialsFromTLSConfig(featherTLSConfig *cap.FeatherTLSConfig, insecureSkipVerify bool) (credentials.TransportCredentials, error) {
+	if featherTLSConfig == nil || featherTLSConfig.RootCertPEM == nil || len(*featherTLSConfig.RootCertPEM) == 0 {
+		return nil, errors.New("missing feather TLS root certificate")
+	}
+	serverName := ""
+	if featherTLSConfig.ServerName != nil {
+		serverName = *featherTLSConfig.ServerName
+	}
+	return tls.GetTransportCredentialsFromCertBytes(*featherTLSConfig.RootCertPEM, insecureSkipVerify, serverName)
+}
 
 func randomString(n int) string {
 	b := make([]rune, n)
@@ -74,29 +162,6 @@ func ValidateVhostDomain(host string) error {
 		}
 	}
 	return errors.New("Bad host: " + host)
-}
-
-// IsCertValidBySupportedDomains accepts a certificate
-func IsCertValidBySupportedDomains(byteCert []byte,
-	certValidationHelper func(cert *x509.Certificate, host string, selfSignedOk bool) (bool, error),
-) (bool, *x509.Certificate, error) {
-	var ok bool
-	var err error
-	block, _ := pem.Decode(byteCert)
-	if block == nil {
-		return false, nil, errors.New("failed to parse certificate PEM")
-	}
-	cert, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
-		return false, nil, errors.New("failed to parse certificate: " + err.Error())
-	}
-
-	for _, domain := range coreopts.BuildOptions.GetSupportedDomains(prod.IsProd()) {
-		if ok, err = certValidationHelper(cert, domain, prod.IsProd()); ok {
-			return ok, cert, err
-		}
-	}
-	return ok, cert, err
 }
 
 func ValidateVhostInverse(host string, protocol string, inverse bool, skipPort bool, logger ...*log.Logger) error {
@@ -191,6 +256,19 @@ func ValidateVhostInverse(host string, protocol string, inverse bool, skipPort b
 	return errors.New("Bad host: " + host)
 }
 
+func (agentconfig *AgentConfigs) getTransportCreds() (credentials.TransportCredentials, error) {
+	agentconfig.credsOnce.Do(func() {
+		agentconfig.cachedCreds, agentconfig.cachedCredsErr = getTransportCredentialsFromTLSConfig(agentconfig.TLSConfig, false)
+	})
+	if agentconfig.cachedCredsErr != nil {
+		return nil, agentconfig.cachedCredsErr
+	}
+	if agentconfig.cachedCreds == nil {
+		return nil, errors.New("missing cap transport credentials")
+	}
+	return agentconfig.cachedCreds, nil
+}
+
 func (agentconfig *AgentConfigs) RetryingPenseFeatherQuery(pense string) (*string, error) {
 	return agentconfig.RetryingPenseFeatherQueryWithContext(agentconfig.FeatherContext, pense)
 }
@@ -200,7 +278,7 @@ func (agentconfig *AgentConfigs) RetryingPenseFeatherQueryWithContext(featherCtx
 		maxRetries = 17
 		retrySleep = 300 * time.Millisecond
 	)
-	creds, credErr := tls.GetTransportCredentials(false, agentconfig.Drone)
+	creds, credErr := agentconfig.getTransportCreds()
 	if credErr != nil {
 		return nil, credErr
 	}
@@ -209,7 +287,6 @@ func (agentconfig *AgentConfigs) RetryingPenseFeatherQueryWithContext(featherCtx
 	if err != nil {
 		return nil, err
 	}
-
 	conn, err := grpc.Dial(*agentconfig.FeatherHostPort, grpc.WithTransportCredentials(creds))
 	if err != nil {
 		return nil, err
@@ -217,16 +294,21 @@ func (agentconfig *AgentConfigs) RetryingPenseFeatherQueryWithContext(featherCtx
 	defer conn.Close()
 	c := cap.NewCapClient(conn)
 
+	var featherErr error
 	retry := 0
 	for retry < maxRetries {
 		result, err := agentconfig.penseFeatherQueryWithClient(featherCtx, pense, c)
 
 		if err != nil || result == nil || *result == "...." {
+			featherErr = err
 			time.Sleep(retrySleep)
 			retry = retry + 1
 		} else {
 			return result, err
 		}
+	}
+	if featherErr != nil && featherCtx.Log != nil {
+		featherCtx.Log.Println("RetryingPenseFeatherQueryWithContext: " + featherErr.Error())
 	}
 	return nil, errors.New("unavailable secrets")
 }
@@ -243,9 +325,9 @@ func (agentconfig *AgentConfigs) penseFeatherQueryWithClient(featherCtx *cap.Fea
 
 	for {
 		// Contact the server and print out its response.
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second*3)
-		defer cancel()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
 		_, err := c.Pense(ctx, &cap.PenseRequest{Pense: "", PenseIndex: ""})
+		cancel()
 		if err != nil {
 			st, ok := status.FromError(err)
 
@@ -266,9 +348,9 @@ func (agentconfig *AgentConfigs) penseFeatherQueryWithClient(featherCtx *cap.Fea
 	}
 
 	for {
-		penseCtx, penseCancel := context.WithTimeout(context.Background(), time.Second*3)
-		defer penseCancel()
+		penseCtx, penseCancel := context.WithTimeout(context.Background(), time.Second*5)
 		r, err = c.Pense(penseCtx, &cap.PenseRequest{Pense: penseCode, PenseIndex: pense})
+		penseCancel()
 		if err != nil {
 			st, ok := status.FromError(err)
 
@@ -286,13 +368,15 @@ func (agentconfig *AgentConfigs) penseFeatherQueryWithClient(featherCtx *cap.Fea
 	var penseProtect *string
 	rPense := r.GetPense()
 	penseProtect = &rPense
-	memprotectopts.MemProtect(nil, penseProtect)
+	if err := memprotectopts.MemProtect(nil, penseProtect); err != nil {
+		return nil, err
+	}
 
 	return penseProtect, nil
 }
 
 func (agentconfig *AgentConfigs) PenseFeatherQuery(featherCtx *cap.FeatherContext, pense string) (*string, error) {
-	creds, credErr := tls.GetTransportCredentials(false, agentconfig.Drone)
+	creds, credErr := agentconfig.getTransportCreds()
 	if credErr != nil {
 		return nil, credErr
 	}
@@ -311,7 +395,7 @@ func (agentconfig *AgentConfigs) PenseFeatherQuery(featherCtx *cap.FeatherContex
 	return agentconfig.penseFeatherQueryWithClient(featherCtx, pense, cap.NewCapClient(conn))
 }
 
-func NewAgentConfig(tokenCache *cache.TokenCache,
+func NewAgentConfig(driverConfig *config.DriverConfig,
 	agentTokenName string,
 	env string,
 	acceptRemoteFunc func(*cap.FeatherContext, int, string) (bool, error),
@@ -322,15 +406,19 @@ func NewAgentConfig(tokenCache *cache.TokenCache,
 	drone ...*bool,
 ) (*AgentConfigs, *TrcShConfig, error) {
 	if isShellRunner {
-		tokenCache.SetVaultAddress(tokenCache.VaultAddressPtr)
+		if eUtils.RefLength(driverConfig.CoreConfig.TokenCache.VaultAddressPtr) > 0 {
+			if err := driverConfig.CoreConfig.TokenCache.SetVaultAddress(driverConfig.CoreConfig.TokenCache.VaultAddressPtr); err != nil {
+				return nil, nil, err
+			}
+		}
 		return &AgentConfigs{Env: &env}, &TrcShConfig{
 			IsShellRunner: isShellRunner,
 			Env:           env,
 			EnvContext:    env,
-			TokenCache:    tokenCache,
+			TokenCache:    driverConfig.CoreConfig.TokenCache,
 		}, nil
 	}
-	agentTokenPtr := tokenCache.GetToken(agentTokenName)
+	agentTokenPtr := driverConfig.CoreConfig.TokenCache.GetToken(agentTokenName)
 	if agentTokenPtr == nil {
 		logger.Println("trcsh Failed to bootstrap")
 		return nil, nil, errors.New("missing required agent auth")
@@ -341,7 +429,7 @@ func NewAgentConfig(tokenCache *cache.TokenCache,
 		fmt.Fprintf(os.Stderr, ".")
 	}
 
-	mod, modErr := helperkv.NewModifier(false, agentTokenPtr, tokenCache.VaultAddressPtr, env, nil, true, nil)
+	mod, modErr := helperkv.NewModifier(false, agentTokenPtr, driverConfig.CoreConfig.TokenCache.VaultAddressPtr, env, nil, true, nil)
 	if modErr != nil {
 		logger.Println("trcsh Failed to bootstrap")
 		os.Exit(-1)
@@ -384,17 +472,27 @@ func NewAgentConfig(tokenCache *cache.TokenCache,
 		}
 		trcHatHostLocal := new(string)
 		trcHatEncryptPass := data["trcHatEncryptPass"].(string)
-		memprotectopts.MemProtect(nil, &trcHatEncryptPass)
+		if err := memprotectopts.MemProtect(nil, &trcHatEncryptPass); err != nil {
+			return nil, nil, err
+		}
 		trcHatEncryptSalt := data["trcHatEncryptSalt"].(string)
-		memprotectopts.MemProtect(nil, &trcHatEncryptSalt)
+		if err := memprotectopts.MemProtect(nil, &trcHatEncryptSalt); err != nil {
+			return nil, nil, err
+		}
 		hatHandshakeHostAddr := fmt.Sprintf("%s:%s", data["trcHatHost"].(string), data["trcHatHandshakePort"].(string))
-		memprotectopts.MemProtect(nil, &hatHandshakeHostAddr)
+		if err := memprotectopts.MemProtect(nil, &hatHandshakeHostAddr); err != nil {
+			return nil, nil, err
+		}
 		trcHatHandshakeCode := data["trcHatHandshakeCode"].(string)
-		memprotectopts.MemProtect(nil, &trcHatHandshakeCode)
+		if err := memprotectopts.MemProtect(nil, &trcHatHandshakeCode); err != nil {
+			return nil, nil, err
+		}
 		sessionIdentifier := "sessionIdDynamicFill"
 
 		hatFeatherHostAddr := fmt.Sprintf("%s:%s", data["trcHatHost"].(string), data["trcHatSecretsPort"].(string))
-		memprotectopts.MemProtect(nil, &hatFeatherHostAddr)
+		if err := memprotectopts.MemProtect(nil, &hatFeatherHostAddr); err != nil {
+			return nil, nil, err
+		}
 		var trcHatEnv string
 		if strings.HasPrefix(env, data["trcHatEnv"].(string)) {
 			trcHatEnv = env
@@ -412,8 +510,12 @@ func NewAgentConfig(tokenCache *cache.TokenCache,
 		if len(drone) > 0 {
 			isDrone = *drone[0]
 		}
+		featherTLSConfig, tlsErr := LoadFeatherTLSConfig(driverConfig, mod, data["trcHatHost"].(string), logger)
+		if tlsErr != nil {
+			return nil, nil, tlsErr
+		}
 		agentconfig := &AgentConfigs{
-			captiplib.FeatherCtlInit(nil,
+			FeatherContext: captiplib.FeatherCtlInit(nil,
 				trcHatHostLocal,
 				&trcHatEncryptPass,
 				&trcHatEncryptSalt,
@@ -421,14 +523,16 @@ func NewAgentConfig(tokenCache *cache.TokenCache,
 				&trcHatHandshakeCode,
 				&sessionIdentifier,
 				&env,
+				featherTLSConfig,
 				acceptRemoteFunc, interruptedFunc),
-			agentTokenPtr,
-			&hatFeatherHostAddr,
-			new(string),
-			&deployments,
-			&trcHatEnv,
-			&isDrone,
+			AgentToken:      agentTokenPtr,
+			FeatherHostPort: &hatFeatherHostAddr,
+			DeployRoleID:    new(string),
+			Deployments:     &deployments,
+			Env:             &trcHatEnv,
+			Drone:           &isDrone,
 		}
+		agentconfig.FeatherContext.Log = driverConfig.CoreConfig.Log
 
 		if !initNewTrcsh {
 			return agentconfig, nil, nil
@@ -438,7 +542,7 @@ func NewAgentConfig(tokenCache *cache.TokenCache,
 			Env:           trcHatEnv,
 			IsShellRunner: isShellRunner,
 			EnvContext:    trcHatEnv,
-			TokenCache:    tokenCache,
+			TokenCache:    driverConfig.CoreConfig.TokenCache,
 		}
 
 		var bambooRolePtr *string
@@ -466,7 +570,9 @@ func NewAgentConfig(tokenCache *cache.TokenCache,
 				fmt.Fprintf(os.Stderr, ".")
 			}
 		}
-		tokenCache.AddRoleStr("bamboo", bambooRolePtr)
+		if err := driverConfig.CoreConfig.TokenCache.AddRoleStr("bamboo", bambooRolePtr); err != nil {
+			return nil, nil, err
+		}
 
 		if eUtils.RefLength(vaultAddressPtr) == 0 {
 			vaultAddressPtr, penseError = agentconfig.RetryingPenseFeatherQuery("caddress")
@@ -479,10 +585,12 @@ func NewAgentConfig(tokenCache *cache.TokenCache,
 				fmt.Fprintf(os.Stderr, ".")
 			}
 		}
-		tokenCache.SetVaultAddress(vaultAddressPtr)
+		if err := driverConfig.CoreConfig.TokenCache.SetVaultAddress(vaultAddressPtr); err != nil {
+			return nil, nil, err
+		}
 
 		if eUtils.RefLength(pluginAnyPtr) == 0 {
-			if kernelopts.BuildOptions.IsKernel() && tokenCache.GetToken("config_token_pluginany") == nil {
+			if kernelopts.BuildOptions.IsKernel() && driverConfig.CoreConfig.TokenCache.GetToken("config_token_pluginany") == nil {
 				pluginAnyPtr, penseError = agentconfig.RetryingPenseFeatherQuery("token")
 				if penseError != nil {
 					return nil, nil, penseError
@@ -495,10 +603,59 @@ func NewAgentConfig(tokenCache *cache.TokenCache,
 				}
 			}
 		}
-		tokenCache.AddToken("config_token_pluginany", pluginAnyPtr)
-
+		if eUtils.RefLength(pluginAnyPtr) > 0 {
+			if err := driverConfig.CoreConfig.TokenCache.AddToken("config_token_pluginany", pluginAnyPtr); err != nil {
+				return nil, nil, err
+			}
+		}
 		return agentconfig, trcshConfig, nil
 	}
+}
+
+func NewTlsFeatherConfig(agentconfig *AgentConfigs, driverConfig *config.DriverConfig, serverName string, logger *log.Logger) error {
+	if agentconfig == nil || agentconfig.FeatherContext == nil {
+		return errors.New("missing agent config for TLS setup")
+	}
+	if driverConfig == nil || driverConfig.CoreConfig == nil || driverConfig.CoreConfig.TokenCache == nil {
+		return errors.New("missing driver config for TLS setup")
+	}
+
+	wantedTokenName := fmt.Sprintf("config_token_%s", eUtils.GetEnvBasis(driverConfig.CoreConfig.Env))
+	configToken := driverConfig.CoreConfig.TokenCache.GetToken(wantedTokenName)
+
+	// If token not in cache, fetch it using AutoAuth
+	if configToken == nil {
+		var tokenPtr *string
+		roleEntity := "bamboo"
+		autoAuthErr := eUtils.AutoAuth(driverConfig, &wantedTokenName, &tokenPtr, &driverConfig.CoreConfig.Env, &driverConfig.CoreConfig.EnvBasis, &roleEntity, false)
+		if autoAuthErr != nil {
+			return errors.New("failed to fetch config token via AutoAuth: " + autoAuthErr.Error())
+		}
+
+		if tokenPtr == nil {
+			return errors.New("failed to fetch config token via AutoAuth.")
+		}
+
+		configToken = tokenPtr
+
+		// Cache the token for future use
+		if err := driverConfig.CoreConfig.TokenCache.AddToken(wantedTokenName, configToken); err != nil {
+			return err
+		}
+	}
+
+	mod, modErr := helperkv.NewModifier(false, configToken, driverConfig.CoreConfig.TokenCache.VaultAddressPtr, driverConfig.CoreConfig.Env, nil, true, nil)
+	if modErr != nil {
+		return modErr
+	}
+
+	featherTLSConfig, tlsErr := LoadFeatherTLSConfig(driverConfig, mod, serverName, logger)
+	if tlsErr != nil {
+		return tlsErr
+	}
+
+	agentconfig.FeatherContext.TLSConfig = featherTLSConfig
+	return nil
 }
 
 func PenseQuery(trcshDriverConfig *TrcshDriverConfig, capPath string, pense string) (*string, error) {
@@ -526,7 +683,7 @@ func PenseQuery(trcshDriverConfig *TrcshDriverConfig, capPath string, pense stri
 		return new(string), errors.New("tap writer error")
 	}
 
-	creds, err := tls.GetTransportCredentials(true)
+	creds, err := tls.GetLoopBackTransportCredentials()
 	if err != nil {
 		return nil, err
 	}
@@ -550,16 +707,18 @@ func PenseQuery(trcshDriverConfig *TrcshDriverConfig, capPath string, pense stri
 
 	// Contact the server and print out its response.
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*3)
-	defer cancel()
 
 	r, penseErr := c.Pense(ctx, &cap.PenseRequest{Pense: penseCode, PenseIndex: pense})
+	defer cancel()
 	if penseErr != nil {
 		return new(string), errors.Join(errors.New("pense error"), penseErr)
 	}
 	var penseProtect *string
 	rPense := r.GetPense()
 	penseProtect = &rPense
-	memprotectopts.MemProtect(nil, penseProtect)
+	if err := memprotectopts.MemProtect(nil, penseProtect); err != nil {
+		return nil, err
+	}
 
 	return penseProtect, nil
 }

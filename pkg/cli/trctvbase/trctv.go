@@ -13,8 +13,8 @@ import (
 
 	"github.com/trimble-oss/tierceron-core/v2/buildopts/kernelopts"
 	"github.com/trimble-oss/tierceron-core/v2/buildopts/memonly"
-	"github.com/trimble-oss/tierceron-core/v2/buildopts/memprotectopts"
 	"github.com/trimble-oss/tierceron/buildopts/coreopts"
+	"github.com/trimble-oss/tierceron/buildopts/memprotectopts"
 	eUtils "github.com/trimble-oss/tierceron/pkg/utils"
 	"github.com/trimble-oss/tierceron/pkg/utils/config"
 	helperkv "github.com/trimble-oss/tierceron/pkg/vaulthelper/kv"
@@ -87,7 +87,9 @@ func CommonMain(
 	driverConfig *config.DriverConfig,
 ) error {
 	if memonly.IsMemonly() {
-		memprotectopts.MemProtectInit(nil)
+		if err := memprotectopts.MemProtectInit(nil); err != nil {
+			return err
+		}
 	}
 
 	isShellCmd := driverConfig != nil && driverConfig.IsShellCommand
@@ -177,6 +179,9 @@ func CommonMain(
 		flagset.Usage()
 		return nil
 	}
+	if eUtils.HasInvalidAddrFlag(flagset) {
+		return nil
+	}
 
 	if *versionPtr != "" {
 		versionNum, convErr := strconv.Atoi(*versionPtr)
@@ -247,7 +252,9 @@ func CommonMain(
 			driverConfig.CoreConfig.TokenCache.VaultAddressPtr = addrPtr
 		}
 		if tokenPtr != nil && *tokenPtr != "" {
-			driverConfig.CoreConfig.TokenCache.AddToken(tokenName, tokenPtr)
+			if err := driverConfig.CoreConfig.TokenCache.AddToken(tokenName, tokenPtr); err != nil {
+				return err
+			}
 		} else {
 			roleEntity := "bamboo"
 			autoErr := eUtils.AutoAuth(driverConfig, &tokenName, &tokenPtr, &env, envCtxPtr, &roleEntity, *pingPtr)
