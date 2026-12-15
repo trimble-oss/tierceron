@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	tccore "github.com/trimble-oss/tierceron-core/v2/core"
@@ -19,6 +20,16 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
+
+var trcshTalkMessageLoggingActive atomic.Bool
+
+func SetTrcshTalkMessageLoggingActive(active bool) {
+	trcshTalkMessageLoggingActive.Store(active)
+}
+
+func IsTrcshTalkMessageLoggingActive() bool {
+	return trcshTalkMessageLoggingActive.Load()
+}
 
 // StartTrashTalkingGeneric is a minimal generic version of the loop that previously
 // used concrete protobuf types. All pb specifics are pushed into the provided callbacks.
@@ -162,6 +173,7 @@ func ProcessTrcshTalkRequestGeneric(
 	tlsConfigProvider func(serverName string, certBytes []byte) (*tls.Config, error),
 	newClient func(*grpc.ClientConn) any,
 	invokeDiagnostics func(client any, ctx context.Context, req proto.Message) (proto.Message, error),
+	requestContexts ...context.Context,
 ) (proto.Message, error) {
 	if ctx == nil {
 		return nil, errors.New("nil config context")
@@ -282,6 +294,9 @@ func ProcessTrcshTalkRequestGeneric(
 	defer conn.Close()
 	client := newClient(conn)
 	callCtx := context.Background()
+	if len(requestContexts) > 0 && requestContexts[0] != nil {
+		callCtx = requestContexts[0]
+	}
 	if ttbToken != nil {
 		callCtx = WithTTBTokenOutgoingContext(callCtx, *ttbToken)
 	}
@@ -290,6 +305,7 @@ func ProcessTrcshTalkRequestGeneric(
 	}
 	callCtx = WithHubClientPodOutgoingContext(callCtx, ctx)
 	callCtx = WithHubClientStatefulSetOutgoingContext(callCtx, ctx)
+	callCtx = withOutgoingMetadata(callCtx, HubClientRegionMetadataKey, NormalizeRegion(ctx.Region))
 	diagRes, err := invokeDiagnostics(client, callCtx, diagReq)
 	if err != nil {
 		ctx.Log.Printf("ProcessTrcshTalkRequestGeneric: bad response: %v\n", err)

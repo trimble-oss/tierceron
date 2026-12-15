@@ -80,6 +80,7 @@ func (tfmContext *TrcFlowMachineContext) removeCompositeKeyChangedTableEntries(t
 	var changedEntriesQuery string
 
 	changesLock.Lock()
+	defer changesLock.Unlock()
 	changedEntriesQuery = getCompositeChangeIDQuery(tfContext.FlowHeader.SourceAlias, tfContext.ChangeFlowName, indexColumnNames)
 
 	_, _, matrixChangedEntries, err := trcdb.Query(tfmContext.TierceronEngine, changedEntriesQuery, tfContext.QueryLock)
@@ -97,7 +98,6 @@ func (tfmContext *TrcFlowMachineContext) removeCompositeKeyChangedTableEntries(t
 			return nil, err
 		}
 	}
-	changesLock.Unlock()
 	return matrixChangedEntries, nil
 }
 
@@ -283,6 +283,7 @@ func (tfmContext *TrcFlowMachineContext) removeStatisticChangedTableEntries(tcfl
 	indexColumnNamesSlice := indexColumnNames.([]string)
 
 	changesLock.Lock()
+	defer changesLock.Unlock()
 	changedEntriesQuery = getStatisticChangeIDQuery(tfContext.FlowHeader.SourceAlias, tfContext.ChangeFlowName, indexColumnNamesSlice)
 
 	_, _, matrixChangedEntries, err := trcdb.Query(tfmContext.TierceronEngine, changedEntriesQuery, tfContext.QueryLock)
@@ -298,7 +299,6 @@ func (tfmContext *TrcFlowMachineContext) removeStatisticChangedTableEntries(tcfl
 			return nil, err
 		}
 	}
-	changesLock.Unlock()
 	return matrixChangedEntries, nil
 }
 
@@ -312,6 +312,11 @@ func (tfmContext *TrcFlowMachineContext) vaultPersistPushRemoteChanges(
 	flowPushRemote func(flowcore.FlowContext, map[string]any) error,
 ) error {
 	tfContext := tcflowContext.(*TrcFlowContext)
+	if tfContext.ReadOnly {
+		return nil
+	}
+	tfContext.persistenceMu.Lock()
+	defer tfContext.persistenceMu.Unlock()
 
 	var matrixChangedEntries [][]any
 	var removeErr error
@@ -375,6 +380,9 @@ func (tfmContext *TrcFlowMachineContext) vaultPersistPushRemoteChanges(
 				}
 			}
 
+			if tfContext.skipVaultWrites {
+				continue
+			}
 			indexPath, indexPathErr := getIndexedPathExt(tfmContext.TierceronEngine, rowDataMap, indexColumnNames, tfContext.FlowHeader.SourceAlias, tfContext.FlowHeader.TableName(), func(engine any, query map[string]any) (string, []string, [][]any, error) {
 				return trcdb.Query(engine.(*trcengine.TierceronEngine), query["TrcQuery"].(string), tfContext.QueryLock)
 			})
@@ -489,6 +497,14 @@ func (tfmContext *TrcFlowMachineContext) vaultPersistPushRemoteChanges(
 		for i, column := range changedTableColumns {
 			rowDataMap[column] = changedTableRowData[0][i]
 		}
+		if tfContext.skipVaultWrites {
+			if mysqlPushEnabled && flowPushRemote != nil {
+				if pushError := flowPushRemote(tfContext, rowDataMap); pushError != nil {
+					eUtils.LogErrorObject(tfmContext.DriverConfig.CoreConfig, pushError, false)
+				}
+			}
+			continue
+		}
 		// Convert matrix/slice to table map
 		// Columns are keys, values in tenantData
 
@@ -582,6 +598,13 @@ func (tfmContext *TrcFlowMachineContext) seedTrcDBFromVault(
 	tfContext *TrcFlowContext,
 	filteredIndexProvidedValues []string,
 ) error {
+	defer func() {
+		if tfContext.Inserter != nil {
+			tfContext.Inserter.Close(tfmContext.TierceronEngine.Context)
+			tfContext.Inserter = nil
+		}
+	}()
+
 	var indexValues []string = []string{}
 	var secondaryIndexes []string
 	var err error
@@ -590,16 +613,13 @@ func (tfmContext *TrcFlowMachineContext) seedTrcDBFromVault(
 
 	if (kernelOrdinal > 0) &&
 		kernelopts.BuildOptions.IsKernel() &&
+		!kernelopts.BuildOptions.IsKernelZ() &&
 		tfContext.FlowHeader.FlowName() != flowcore.TierceronControllerFlow.FlowName() {
 		// If a filtered list is provide, it'll be ok to continue even in the hive...
 		// This is because we're planning to have support for "sparse" TrcDb in the hive kernel
 		// for id's > 0.
 		if filteredIndexProvidedValues == nil {
 			// What still needs to be done here
-			if tfContext.Inserter != nil {
-				tfContext.Inserter.Close(tfmContext.TierceronEngine.Context)
-				tfContext.Inserter = nil
-			}
 			return nil
 		} else {
 			indexValues = filteredIndexProvidedValues
@@ -717,11 +737,6 @@ func (tfmContext *TrcFlowMachineContext) seedTrcDBFromVault(
 				continue
 			}
 		}
-	}
-
-	if tfContext.Inserter != nil {
-		tfContext.Inserter.Close(tfmContext.TierceronEngine.Context)
-		tfContext.Inserter = nil
 	}
 
 	return nil

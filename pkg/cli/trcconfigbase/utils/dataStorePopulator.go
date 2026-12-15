@@ -157,6 +157,9 @@ func (cds *ConfigDataStore) Init(config *coreconfig.CoreConfig,
 					if secretBucket, ok = secretBuckets[bucket].(map[string]any); !ok {
 						secretBucket, err = mod.ReadData(bucket)
 						if err != nil {
+							if errors.Is(err, helperkv.ErrLatestAvailable) {
+								return err
+							}
 							eUtils.LogInfo(config, fmt.Sprintf("Failure to read from bucket. %v\n", err))
 							noValueKeys = append(noValueKeys, k)
 						} else {

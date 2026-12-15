@@ -76,6 +76,7 @@ type TrcFlowMachineContext struct {
 	Env                       string
 	Id                        int // podnumber
 	RawTrcdbMode              bool
+	TrcdbMode                 string
 	FlowControllerInit        bool
 	FlowControllerUpdateLock  sync.Mutex
 	FlowControllerUpdateAlert chan string
@@ -104,6 +105,10 @@ type TrcFlowMachineContext struct {
 }
 
 var _ flowcore.FlowMachineContext = (*TrcFlowMachineContext)(nil)
+
+func (tfmContext *TrcFlowMachineContext) GetTrcdbMode() string {
+	return tfmContext.TrcdbMode
+}
 
 func (tfmContext *TrcFlowMachineContext) GetEnv() string {
 	return tfmContext.Env
@@ -728,13 +733,18 @@ func (tfmContext *TrcFlowMachineContext) seedTrcDBCycle(tfContext *TrcFlowContex
 				tfmContext.GetTableModifierLock(),
 			)
 		*/
-		tfmContext.seedTrcDBFromVault(tfContext, nil) // New implementation - direct approach
+		seedErr := tfmContext.seedTrcDBFromVault(tfContext, nil)
 
 		tfmContext.GetTableModifierLock().Lock()
 		for _, trigger := range removedTriggers {
 			tfmContext.TierceronEngine.Database.CreateTrigger(tfmContext.TierceronEngine.Context, trigger)
 		}
 		tfmContext.GetTableModifierLock().Unlock()
+		if seedErr != nil && tfmContext.TrcdbMode == "sparse" && tfContext.CustomSeedTrcDb != nil {
+			tfmContext.Log("Sparse Vault index seed failed: "+tfContext.FlowHeader.TableName(), seedErr)
+			seedInitCompleteChan <- false
+			return
+		}
 		seedInitCompleteChan <- true
 		if importChan, ok := tfContext.RemoteDataSource["vaultImportChannel"].(chan bool); ok {
 			importChan <- true
@@ -836,7 +846,16 @@ func (tfmContext *TrcFlowMachineContext) SyncTableCycle(tcflowContext flowcore.F
 	} else {
 		seedInitComplete <- true
 	}
-	<-seedInitComplete
+	if !<-seedInitComplete {
+		tfContext.SetFlowState(flowcorehelper.CurrentFlowState{State: -1, SyncMode: "sparse seed failed"})
+		tfContext.CancelTheContext()
+		tfmContext.FlowControllerLock.Lock()
+		if tfmContext.InitConfigWG != nil {
+			tfmContext.InitConfigWG.Done()
+		}
+		tfmContext.FlowControllerLock.Unlock()
+		return
+	}
 	if tfContext.WantsInitNotify && tfContext.FlowHeader.TableName() != flowcore.TierceronControllerFlow.FlowName() {
 		if tfContext.GetFlowStateAlias() != "" {
 			dfstat.UpdateDataFlowStatistic("Flows", tfContext.GetFlowStateAlias(), "Load complete", "2", 1, tfmContext.Log)
@@ -858,7 +877,7 @@ func (tfmContext *TrcFlowMachineContext) SyncTableCycle(tcflowContext flowcore.F
 				tfmContext.DriverConfig.CoreConfig.Log.Println("GetDFSPathName returned an empty index path value.")
 				return
 			}
-			DeliverStatistic(tfmContext, tfContext, tfContext.GoMod, dfstat, "flume", tenantIndexPath, tenantDFSIdPath, tfmContext.DriverConfig.CoreConfig.Log, true)
+			DeliverStatistic(tfmContext, tfContext, tfContext.GoMod, dfstat, "flume", tenantIndexPath, tenantDFSIdPath, tfmContext.DriverConfig.CoreConfig.Log, !tfContext.ReadOnly)
 			tfmContext.DriverConfig.CoreConfig.Log.Printf("Delivered dataflow statistic: %s\n", dfstat.Name)
 		} else {
 			tfmContext.Log("deliver stat ctx extraction error: "+tfContext.FlowHeader.TableName(), err)
@@ -933,6 +952,8 @@ func (tfmContext *TrcFlowMachineContext) GetAuthExtended(getExtensionAuthCompone
 	return tfmContext.ExtensionAuthData, authErr
 }
 
+// CallDBQueryN executes SQL across the specified flows. The INSERT operation also
+// accepts REPLACE statements; the SQL engine determines the write semantics.
 func (tfmContext *TrcFlowMachineContext) CallDBQueryN(trcdbExchange *tccore.TrcdbExchange,
 	queryMap map[string]any,
 	bindingsI map[string]any, // Optional param
@@ -967,6 +988,7 @@ func (tfmContext *TrcFlowMachineContext) CallDBQueryN(trcdbExchange *tccore.Trcd
 	}
 	switch operation {
 	case "INSERT":
+		var tableName string
 		var matrix [][]any
 		var err error
 
@@ -977,10 +999,8 @@ func (tfmContext *TrcFlowMachineContext) CallDBQueryN(trcdbExchange *tccore.Trcd
 		tfContext := tfmContext.GetFlowContext(flowcore.FlowNameType(trcdbExchange.Flows[0])).(*TrcFlowContext)
 
 		if bindingsI == nil {
-			_, _, matrix, err = trcdb.QueryN(tfmContext.TierceronEngine, queryMap["TrcQuery"].(string), queryMask, *tfmContext.BitLock)
-			if len(matrix) == 0 {
-				success = false
-			}
+			tableName, _, matrix, err = trcdb.QueryN(tfmContext.TierceronEngine, queryMap["TrcQuery"].(string), queryMask, *tfmContext.BitLock)
+			success = err == nil && tableName == "ok"
 		} else {
 			bindings := convertUntypedExpressionMap(bindingsI)
 			if bindings == nil {
@@ -996,7 +1016,7 @@ func (tfmContext *TrcFlowMachineContext) CallDBQueryN(trcdbExchange *tccore.Trcd
 		if err != nil {
 			tfmContext.Log("query error", err)
 		}
-		if success && len(matrix) > 0 {
+		if success {
 
 			// If triggers are ever fixed, this can be removed.
 			if changeIDValue, changeIDValueOk := queryMap["TrcChangeId"].(string); changeIDValueOk {
@@ -1208,7 +1228,8 @@ func (tfmContext *TrcFlowMachineContext) CallDBQueryN(trcdbExchange *tccore.Trcd
 }
 
 // CallDBQuery - make a call on Call back to insert or update using the provided query.
-// If this is expected to result in a change to an existing table, thern trigger
+// The INSERT operation also accepts REPLACE statements.
+// If this is expected to result in a change to an existing table, then trigger
 // something to the changed channel.
 func (tfmContext *TrcFlowMachineContext) CallDBQuery(tcflowContext flowcore.FlowContext,
 	queryMap map[string]any,
@@ -1225,13 +1246,12 @@ func (tfmContext *TrcFlowMachineContext) CallDBQuery(tcflowContext flowcore.Flow
 	}
 	switch operation {
 	case "INSERT":
+		var tableName string
 		var matrix [][]any
 		var err error
 		if bindingsI == nil {
-			_, _, matrix, err = trcdb.Query(tfmContext.TierceronEngine, queryMap["TrcQuery"].(string), tfContext.QueryLock)
-			if len(matrix) == 0 && !strings.Contains(queryMap["TrcQuery"].(string), "IGNORE") {
-				success = false
-			}
+			tableName, _, matrix, err = trcdb.Query(tfmContext.TierceronEngine, queryMap["TrcQuery"].(string), tfContext.QueryLock)
+			success = err == nil && tableName == "ok"
 		} else {
 			bindings := convertUntypedExpressionMap(bindingsI)
 			if bindings == nil {
@@ -1626,10 +1646,13 @@ func (tfmContext *TrcFlowMachineContext) PathToTableRowHelper(tcflowContext flow
 			return nil, &SkipRowError{Reason: "row excluded by flow startup filter"}
 		}
 	}
-	row := tfmContext.writeToTableHelper(tfContext, nil, rowDataMap)
+	row, err := tfmContext.writeToTableHelper(tfContext, nil, rowDataMap)
+	if err != nil {
+		return nil, err
+	}
 
 	if region, exists := rowDataMap["region"]; exists {
-		if kernelopts.BuildOptions.IsKernel() && !eUtils.IsRegionSupported(tfmContext.DriverConfig, region) {
+		if kernelopts.BuildOptions.IsKernel() && !kernelopts.BuildOptions.IsKernelZ() && !eUtils.IsRegionSupported(tfmContext.DriverConfig, region) {
 			return nil, &SkipRowError{
 				Reason: fmt.Sprintf("Region mismatch: %s (row) vs %v (current)",
 					region, tfmContext.DriverConfig.CoreConfig.Regions),
@@ -1669,7 +1692,7 @@ func (tfmContext *TrcFlowMachineContext) LoadBaseTemplate(
 	return &baseTableTemplate, loadTemplateError
 }
 
-func (tfmContext *TrcFlowMachineContext) writeToTableHelper(tfContext *TrcFlowContext, valueColumns map[string]string, secretColumns map[string]string) []any {
+func (tfmContext *TrcFlowMachineContext) writeToTableHelper(tfContext *TrcFlowContext, valueColumns map[string]string, secretColumns map[string]string) ([]any, error) {
 	tableSQL, tableOk, _ := tfmContext.TierceronEngine.Database.GetTableInsensitive(nil, tfContext.FlowHeader.TableName())
 	var table *sqlememory.Table
 
@@ -1723,7 +1746,11 @@ func (tfmContext *TrcFlowMachineContext) writeToTableHelper(tfContext *TrcFlowCo
 					iVar = nil
 				}
 			} else {
-				iVar, _ = column.Type.Convert(stringClone(value))
+				cloned, err := stringClone(value)
+				if err != nil {
+					return nil, err
+				}
+				iVar, _ = column.Type.Convert(cloned)
 				allDefaults = false
 			}
 			row = append(row, iVar)
@@ -1751,7 +1778,11 @@ func (tfmContext *TrcFlowMachineContext) writeToTableHelper(tfContext *TrcFlowCo
 				if secretValue == "" {
 					iVar = []uint8(decodedValue)
 				} else {
-					iVar, _ = column.Type.Convert(stringClone(secretValue))
+					cloned, err := stringClone(secretValue)
+					if err != nil {
+						return nil, err
+					}
+					iVar, _ = column.Type.Convert(cloned)
 				}
 				allDefaults = false
 			} else if secretValue == "<Enter Secret Here>" || secretValue == "" {
@@ -1760,7 +1791,11 @@ func (tfmContext *TrcFlowMachineContext) writeToTableHelper(tfContext *TrcFlowCo
 					iVar = nil
 				}
 			} else {
-				iVar, _ = column.Type.Convert(stringClone(secretValue))
+				cloned, err := stringClone(secretValue)
+				if err != nil {
+					return nil, err
+				}
+				iVar, _ = column.Type.Convert(cloned)
 				allDefaults = false
 			}
 			row = append(row, iVar)
@@ -1777,9 +1812,9 @@ func (tfmContext *TrcFlowMachineContext) writeToTableHelper(tfContext *TrcFlowCo
 	}
 
 	if !allDefaults {
-		return row
+		return row, nil
 	}
-	return nil
+	return nil, nil
 }
 
 func (tfmContext *TrcFlowMachineContext) Log(msg string, err error) {
@@ -1813,9 +1848,14 @@ func (tfmContext *TrcFlowMachineContext) WaitAllFlowsLoaded() {
 	}
 	tfmContext.FlowMapLock.RUnlock()
 	for _, flow := range flows {
-		tfmContext.DriverConfig.CoreConfig.Log.Printf("Waiting for flow to unlock: %s\n", flow.FlowHeader.FlowName())
+		initializing := flow.IsInit() && !flow.IsPreloaded()
+		if initializing {
+			tfmContext.DriverConfig.CoreConfig.Log.Printf("Waiting for flow to unlock: %s\n", flow.FlowHeader.FlowName())
+		}
 		flow.WaitFlowLoaded()
-		tfmContext.DriverConfig.CoreConfig.Log.Printf("Flow unlocked: %s\n", flow.FlowHeader.FlowName())
+		if initializing {
+			tfmContext.DriverConfig.CoreConfig.Log.Printf("Flow unlocked: %s\n", flow.FlowHeader.FlowName())
+		}
 	}
 }
 

@@ -37,6 +37,21 @@ func receiver(configCtx *config.ConfigContext) {
 	}
 }
 
+func filterIndexValues(sections []string, filter string) []string {
+	if filter == "" {
+		return sections
+	}
+	var filtered []string
+	for value := range strings.SplitSeq(filter, ",") {
+		for _, section := range sections {
+			if value == section {
+				filtered = append(filtered, section)
+			}
+		}
+	}
+	return filtered
+}
+
 // CommonMain This executable automates the creation of seed files from template file(s).
 // New seed files are written (or overwrite current seed files) to the specified directory.
 func CommonMain(ctx config.ProcessContext,
@@ -134,7 +149,7 @@ func CommonMain(ctx config.ProcessContext,
 		}
 	}
 
-	parseErr := eUtils.CheckInitFlags(flagset, argLines[1:])
+	parseErr := eUtils.CheckXFlags(flagset, argLines[1:])
 	// If help flag was used, print usage and return early
 	if parseErr == flag.ErrHelp {
 		flagset.Usage()
@@ -194,16 +209,26 @@ func CommonMain(ctx config.ProcessContext,
 	}
 	var driverConfigBase *config.DriverConfig
 	if driverConfig == nil {
+		tokenCache, err := cache.NewTokenCache(*tokenNamePtr, tokenPtr, addrPtr)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return
+		}
 		driverConfigBase = &config.DriverConfig{
 			CoreConfig: &coreconfig.CoreConfig{
 				Insecure:      *insecurePtr,
-				TokenCache:    cache.NewTokenCache(*tokenNamePtr, tokenPtr, addrPtr),
+				TokenCache:    tokenCache,
 				ExitOnFailure: true,
 			},
 		}
 	} else {
 		driverConfigBase = driverConfig
-		driverConfigBase.CoreConfig.TokenCache.SetVaultAddress(addrPtr)
+		if eUtils.RefLength(addrPtr) > 0 {
+			if err := driverConfigBase.CoreConfig.TokenCache.SetVaultAddress(addrPtr); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return
+			}
+		}
 	}
 
 	// Initialize logging
@@ -359,7 +384,10 @@ func CommonMain(ctx config.ProcessContext,
 		} else {
 			*tokenPtr = "novault"
 			// Add novault token to cache immediately for this environment
-			driverConfigBase.CoreConfig.TokenCache.AddToken(fmt.Sprintf("config_token_%s", envBasis), tokenPtr)
+			if err := driverConfigBase.CoreConfig.TokenCache.AddToken(fmt.Sprintf("config_token_%s", envBasis), tokenPtr); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return
+			}
 		}
 
 		if len(envVersion) >= 2 { // Put back env+version together
@@ -431,10 +459,16 @@ skipDiff:
 	if !isProd {
 		if eUtils.RefLength(appRoleIDPtr) > 0 && eUtils.RefLength(secretIDPtr) > 0 {
 			appRole := []string{*appRoleIDPtr, *secretIDPtr}
-			driverConfigBase.CoreConfig.TokenCache.AddRole("bamboo", &appRole)
+			if err := driverConfigBase.CoreConfig.TokenCache.AddRole("bamboo", &appRole); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return
+			}
 		}
 		if eUtils.RefLength(addrPtr) > 0 {
-			driverConfigBase.CoreConfig.TokenCache.SetVaultAddress(addrPtr)
+			if err := driverConfigBase.CoreConfig.TokenCache.SetVaultAddress(addrPtr); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return
+			}
 		} else {
 			addrPtr = driverConfigBase.CoreConfig.TokenCache.VaultAddressPtr
 		}
@@ -755,28 +789,24 @@ skipDiff:
 								if err != nil {
 									logger.Printf(err.Error())
 								}
+								if indexList == nil {
+									continue
+								}
 
 								for _, indexPath := range indexList.Data {
 									for _, indexInterface := range indexPath.([]any) {
-										if len(*eUtils.IndexValueFilterPtr) > 0 {
-											if indexInterface != (*eUtils.IndexValueFilterPtr + "/") {
-												continue
-											}
-										}
 										newSectionSlice = append(newSectionSlice, strings.ReplaceAll(indexInterface.(string), "/", ""))
 									}
 								}
 							}
 							delete(listValues.Data, k) // delete it so it doesn't repeat below
 						}
+						sectionSlice = newSectionSlice
 					} else {
 						listValues, err = testMod.ListEnv("values/", driverConfigBase.CoreConfig.Log)
 					}
 					if err != nil {
 						logger.Printf(err.Error())
-					}
-					if len(newSectionSlice) > 0 {
-						sectionSlice = newSectionSlice
 					}
 					if testMod != nil {
 						testMod.Release()
@@ -784,6 +814,9 @@ skipDiff:
 				} else { // novault takes this path
 					if len(*eUtils.IndexedPtr) > 0 {
 						configCtx.ProjectSectionsSlice = append(configCtx.ProjectSectionsSlice, strings.Split(*eUtils.IndexedPtr, ",")...)
+						if *noVaultPtr && len(*eUtils.IndexValueFilterPtr) > 0 {
+							sectionSlice = strings.Split(*eUtils.IndexValueFilterPtr, ",")
+						}
 					}
 
 					if len(*eUtils.RestrictedPtr) > 0 {
@@ -797,19 +830,7 @@ skipDiff:
 			}
 		}
 
-		var filteredSectionSlice []string
-
-		if len(*eUtils.IndexValueFilterPtr) > 0 {
-			filterSlice := strings.SplitSeq(*eUtils.IndexValueFilterPtr, ",")
-			for filter := range filterSlice {
-				for _, section := range sectionSlice {
-					if filter == section {
-						filteredSectionSlice = append(filteredSectionSlice, section)
-					}
-				}
-			}
-			sectionSlice = filteredSectionSlice
-		}
+		sectionSlice = filterIndexValues(sectionSlice, *eUtils.IndexValueFilterPtr)
 		if len(*eUtils.ServiceFilterPtr) > 0 {
 			if len(sectionSlice) == 0 {
 				eUtils.LogAndSafeExit(driverConfigBase.CoreConfig, "No available indexes found for "+*eUtils.IndexValueFilterPtr, 1)
@@ -868,7 +889,10 @@ skipDiff:
 					currentEnvBasis := eUtils.GetEnvBasis(*envPtr)
 					if eUtils.RefLength(driverConfigBase.CoreConfig.TokenCache.GetToken(fmt.Sprintf("config_token_%s", currentEnvBasis))) == 0 {
 						token := "novault"
-						driverConfigBase.CoreConfig.TokenCache.AddToken(fmt.Sprintf("config_token_%s", currentEnvBasis), &token)
+						if err := driverConfigBase.CoreConfig.TokenCache.AddToken(fmt.Sprintf("config_token_%s", currentEnvBasis), &token); err != nil {
+							fmt.Fprintln(os.Stderr, err)
+							return
+						}
 					}
 				}
 				if len(envVersion) >= 2 { // Put back env+version together

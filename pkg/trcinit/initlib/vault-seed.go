@@ -228,6 +228,9 @@ func SeedVault(driverConfig *config.DriverConfig) error {
 		driverConfig.CoreConfig.Env = strings.Split(driverConfig.CoreConfig.Env, "*")[0]
 	}
 	for _, envDir := range files {
+		if driverConfig.SectionKey == "/Index/" && driverConfig.SubSectionValue != "" && !starEnv && driverConfig.CoreConfig.Env == driverConfig.CoreConfig.EnvBasis && envDir.Name() != driverConfig.CoreConfig.Env {
+			continue
+		}
 		if strings.HasPrefix(driverConfig.CoreConfig.Env, envDir.Name()) || (strings.HasPrefix(driverConfig.CoreConfig.Env, "local") && envDir.Name() == "local") || (driverConfig.CoreConfig.WantCerts && strings.HasPrefix(envDir.Name(), "certs")) || (driverConfig.CoreConfig.WantCerts && strings.HasPrefix(envDir.Name(), "pgp")) {
 			if driverConfig.CoreConfig.Env != driverConfig.CoreConfig.EnvBasis && driverConfig.CoreConfig.Env != envDir.Name() { // If raw & env don't match -> current env is env-* so env will be skipped
 				continue
@@ -295,6 +298,9 @@ func SeedVault(driverConfig *config.DriverConfig) error {
 					SeedVaultFromFile(driverConfig, driverConfig.StartDir[0]+"/"+envDir.Name()+"/"+fileSteppedInto.Name())
 					seeded = true
 				} else if fileSteppedInto.Name() == "Index" || fileSteppedInto.Name() == "Restricted" || fileSteppedInto.Name() == "Protected" {
+					if driverConfig.SectionKey == "/Index/" && fileSteppedInto.Name() != "Index" {
+						continue
+					}
 					if eUtils.OnlyBasePtr {
 						continue
 					}
@@ -326,12 +332,26 @@ func SeedVault(driverConfig *config.DriverConfig) error {
 
 							for _, sectionConfigFile := range sectionConfigFiles {
 								path := driverConfig.StartDir[0] + "/" + envDir.Name() + "/" + fileSteppedInto.Name() + "/" + projectDirectory.Name() + "/" + sectionName.Name() + "/" + sectionConfigFile.Name()
-								if strings.HasPrefix(sectionConfigFile.Name(), ".") || (driverConfig.SubSectionValue != "" && (sectionConfigFile.Name() != driverConfig.SubSectionValue)) {
+								value := sectionConfigFile.Name()
+								if driverConfig.SectionKey == "/Index/" && !sectionConfigFile.IsDir() && driverConfig.SubSectionValue != "" {
+									var seedFile bool
+									value, seedFile = strings.CutSuffix(value, "_seed.yml")
+									if !seedFile {
+										continue
+									}
+								}
+								if strings.HasPrefix(sectionConfigFile.Name(), ".") || (driverConfig.SubSectionValue != "" && value != driverConfig.SubSectionValue) {
 									continue
 								}
-								subSectionConfigFiles, err := os.ReadDir(path)
-								if err != nil {
-									driverConfig.CoreConfig.Log.Printf("Sub Sections Couldn't read into: %s \n", driverConfig.SubSectionName)
+								var subSectionConfigFiles []fs.DirEntry
+								if sectionConfigFile.IsDir() {
+									subSectionConfigFiles, err = os.ReadDir(path)
+									if err != nil {
+										return eUtils.LogErrorAndSafeExit(driverConfig.CoreConfig, err, 1)
+									}
+									if len(subSectionConfigFiles) == 0 {
+										continue
+									}
 								}
 
 								if len(subSectionConfigFiles) > 0 {
@@ -352,22 +372,20 @@ func SeedVault(driverConfig *config.DriverConfig) error {
 
 											for _, deepNestedFile := range deepNestedFiles {
 												if deepNestedFile.IsDir() {
-													subSectionPath = subSectionPath + "/" + deepNestedFile.Name()
-													deeplyNestedFiles, err := os.ReadDir(subSectionPath)
+													deepPath := subSectionPath + "/" + deepNestedFile.Name()
+													deeplyNestedFiles, err := os.ReadDir(deepPath)
 													if err != nil {
 														driverConfig.CoreConfig.Log.Printf("Sub secting deep nested Couldn't read into: %s \n", driverConfig.SubSectionName)
 														continue
 													}
 													for _, deeplyNestedFile := range deeplyNestedFiles {
 														if !deeplyNestedFile.IsDir() {
-															subSectionPath = subSectionPath + "/" + deeplyNestedFile.Name()
-															SeedVaultFromFile(driverConfig, subSectionPath)
+															SeedVaultFromFile(driverConfig, deepPath+"/"+deeplyNestedFile.Name())
 															seeded = true
 														}
 													}
 												} else {
-													subSectionPath = subSectionPath + "/" + deepNestedFile.Name()
-													SeedVaultFromFile(driverConfig, subSectionPath)
+													SeedVaultFromFile(driverConfig, subSectionPath+"/"+deepNestedFile.Name())
 													seeded = true
 												}
 											}
@@ -376,7 +394,7 @@ func SeedVault(driverConfig *config.DriverConfig) error {
 											seeded = true
 										}
 									}
-								} else {
+								} else if driverConfig.SectionKey != "/Index/" || driverConfig.SubSectionName == "" {
 									if len(driverConfig.ServiceFilter) > 0 {
 										for _, filter := range driverConfig.ServiceFilter {
 											if strings.HasSuffix(path, filter+"_seed.yml") {
@@ -443,6 +461,9 @@ func SeedVault(driverConfig *config.DriverConfig) error {
 			}
 		}
 	}
+	if !seeded && driverConfig.SectionKey == "/Index/" && driverConfig.SubSectionValue != "" {
+		return eUtils.LogAndSafeExit(driverConfig.CoreConfig, fmt.Sprintf("No seed found for %s index %s=%s", driverConfig.CoreConfig.Env, driverConfig.SectionName, driverConfig.SubSectionValue), 1)
+	}
 	if !seeded && !hasYml {
 		eUtils.LogInfo(driverConfig.CoreConfig, "No seed files found for environment: "+driverConfig.CoreConfig.Env)
 	} else if !seeded {
@@ -481,6 +502,15 @@ func SeedVaultFromFile(driverConfig *config.DriverConfig, filepath string) {
 	if len(driverConfig.ServiceFilter) > 0 && !strings.Contains(filepath, driverConfig.ServiceFilter[0]) {
 		lastSlashIndex := strings.LastIndex(filepath, "/")
 		filepath = filepath[:lastSlashIndex] + "/" + driverConfig.ServiceFilter[0] + "/" + filepath[lastSlashIndex+1:]
+	}
+	if driverConfig.SectionKey == "/Index/" && driverConfig.SubSectionValue != "" {
+		if relative, ok := strings.CutPrefix(filepath, driverConfig.StartDir[0]+"/"); ok {
+			_, section, ok := strings.Cut(relative, "/")
+			if ok && strings.HasPrefix(section, "Index/") {
+				SeedVaultFromData(driverConfig, section, rawFile)
+				return
+			}
+		}
 	}
 	SeedVaultFromData(driverConfig, strings.SplitAfterN(filepath, "/", 3)[2], rawFile)
 }
@@ -900,6 +930,7 @@ func WriteData(driverConfig *config.DriverConfig, path string, data map[string]a
 	}
 	warn, err := mod.Write(path, data, driverConfig.CoreConfig.Log)
 	if err != nil {
+		env, sectionPath := mod.Env, mod.SectionPath
 		mod, err = helperkv.NewModifierFromCoreConfig(driverConfig.CoreConfig, tokenName, driverConfig.CoreConfig.Env, true) // Connect to vault
 		if err != nil {
 			mod, err = helperkv.NewModifierFromCoreConfig(driverConfig.CoreConfig, tokenName, driverConfig.CoreConfig.Env, false) // Connect to vault
@@ -907,11 +938,12 @@ func WriteData(driverConfig *config.DriverConfig, path string, data map[string]a
 				// Panic scenario...  Can't reach secrets engine
 				eUtils.LogErrorAndSafeExit(driverConfig.CoreConfig, err, 1)
 			}
+		}
+		if mod != nil {
+			mod.Env = env
+			mod.SectionPath = sectionPath
 			warn, err = mod.Write(path, data, driverConfig.CoreConfig.Log)
-			if err != nil {
-				// Panic scenario...  Can't reach secrets engine
-				eUtils.LogErrorAndSafeExit(driverConfig.CoreConfig, err, 1)
-			}
+			eUtils.LogErrorAndSafeExit(driverConfig.CoreConfig, err, 1)
 		}
 	}
 

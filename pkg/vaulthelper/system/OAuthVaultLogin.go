@@ -51,7 +51,7 @@ type OAuthLoginResult struct {
 // Example usage:
 //
 //	config := &OAuthLoginConfig{
-//	    OIDCDiscoveryURL: "https://id.trimble.com/.well-known/openid-configuration",
+//	    OIDCDiscoveryURL: "https://identity.example.com/.well-known/openid-configuration",
 //	    ClientID:         os.Getenv("OAUTH_CLIENT_ID"),
 //	    ClientSecret:     "",  // Empty for public client
 //	    RedirectURL:      "http://localhost:8080/callback",
@@ -65,7 +65,9 @@ type OAuthLoginResult struct {
 //	    log.Fatal(err)
 //	}
 //
-//	vault.SetToken(&result.VaultToken)
+//	if err := vault.SetToken(&result.VaultToken); err != nil {
+//	    log.Fatal(err)
+//	}
 //	// Now vault client is authenticated and can access policies granted by JWT role
 func (v *Vault) LoginWithOAuth(ctx context.Context, config *OAuthLoginConfig) (*OAuthLoginResult, error) {
 	// Create OAuth client
@@ -141,7 +143,7 @@ func (v *Vault) LoginWithOAuth(ctx context.Context, config *OAuthLoginConfig) (*
 // Example usage:
 //
 //	config := &OAuthLoginConfig{
-//	    OIDCDiscoveryURL: "https://id.trimble.com/.well-known/openid-configuration",
+//	    OIDCDiscoveryURL: "https://identity.example.com/.well-known/openid-configuration",
 //	    ClientID:         os.Getenv("OAUTH_CLIENT_ID"),
 //	    RedirectURL:      "http://localhost:8080/callback",
 //	    Scopes:           []string{"openid", "profile", "email"},
@@ -163,7 +165,9 @@ func (v *Vault) GetAppRoleCredentialsWithOAuth(ctx context.Context, config *OAut
 	}
 
 	// Set the Vault token from OAuth login
-	v.SetToken(&result.VaultToken)
+	if err := v.SetToken(&result.VaultToken); err != nil {
+		return "", "", nil, err
+	}
 
 	// Get AppRole role-id
 	roleID, _, err = v.GetRoleID(appRoleName)

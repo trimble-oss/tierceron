@@ -45,7 +45,14 @@ func CommonMain(envPtr *string,
 	argLines []string,
 	trcshDriverConfig *capauth.TrcshDriverConfig,
 	mainPluginHandler ...*hive.PluginHandler,
-) error {
+) (resultErr error) {
+	endOperation := memprotectopts.BeginProtectedOperation()
+	defer func() {
+		if err := endOperation(); err != nil {
+			resultErr = errors.Join(resultErr, err)
+		}
+	}()
+
 	var flagEnvPtr *string
 	var tokenPtr *string
 	var addrPtr *string
@@ -190,7 +197,11 @@ func CommonMain(envPtr *string,
 			tokenNamePtr = new(string)
 			*tokenNamePtr = fmt.Sprintf("config_token_plugin%s", *envPtr)
 		}
-		trcshDriverConfig.DriverConfig.CoreConfig.TokenCache.AddToken(*tokenNamePtr, tokenPtr)
+		if eUtils.RefLength(tokenPtr) > 0 {
+			if err := trcshDriverConfig.DriverConfig.CoreConfig.TokenCache.AddToken(*tokenNamePtr, tokenPtr); err != nil {
+				return err
+			}
+		}
 		trcshDriverConfig.DriverConfig.CoreConfig.CurrentTokenNamePtr = tokenNamePtr
 	} else {
 		argOffset := 1
@@ -238,9 +249,13 @@ func CommonMain(envPtr *string,
 
 	if !isRunnableKernelPlugin && !isInternalKernelPlugin {
 		if eUtils.RefLength(addrPtr) == 0 {
-			eUtils.ReadAuthParts(trcshDriverConfig.DriverConfig, false)
+			if _, _, err := eUtils.ReadAuthParts(trcshDriverConfig.DriverConfig, false); err != nil {
+				return err
+			}
 		} else {
-			trcshDriverConfig.DriverConfig.CoreConfig.TokenCache.SetVaultAddress(addrPtr)
+			if err := trcshDriverConfig.DriverConfig.CoreConfig.TokenCache.SetVaultAddress(addrPtr); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -558,6 +573,17 @@ func CommonMain(envPtr *string,
 			return plcErr
 		}
 	}
+	defer func() {
+		// Reclamation waits until all deployments finish. Keep retained
+		// DeploymentConfig values and cached token pointers.
+		shared := []map[string]any{}
+		if trcshDriverConfigBase.DriverConfig.DeploymentConfig != nil {
+			shared = append(shared, *trcshDriverConfigBase.DriverConfig.DeploymentConfig)
+		}
+		if releaseErr := memprotectopts.ReleaseStringValues(pluginToolConfig, shared...); releaseErr != nil {
+			trcshDriverConfigBase.DriverConfig.CoreConfig.Log.Printf("Plugin configuration release incomplete: %v\n", releaseErr)
+		}
+	}()
 
 	if *certifyImagePtr {
 		trcshDriverConfigBase.DriverConfig.CoreConfig.Log.Printf("Certify begin activities\n")

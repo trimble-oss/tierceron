@@ -26,6 +26,7 @@ import (
 	"github.com/townsendmerino/goinfer/tokenizer"
 	"github.com/trimble-oss/tierceron-core/v2/buildopts/plugincoreopts"
 	tccore "github.com/trimble-oss/tierceron-core/v2/core"
+	"github.com/trimble-oss/tierceron-core/v2/identity"
 	ttsdk "github.com/trimble-oss/tierceron/atrium/vestibulum/hive/plugins/trcshtalk/trcshtalksdk"
 	trcshtalkttcore "github.com/trimble-oss/tierceron/atrium/vestibulum/hive/plugins/trcshtalk/ttcore"
 	trcshtalkcommon "github.com/trimble-oss/tierceron/atrium/vestibulum/hive/plugins/trcshtalk/ttcore/common"
@@ -49,17 +50,20 @@ var (
 	localModel                         *localModelRuntime
 	proxyRequests                      = newProxyRequestBroker()
 	proxyReplies                       sync.Map
+	defaultRouter                      = NewRouter(nil, nil)
 	registerDiagnosticsService         = func(server *grpc.Server) {
 		ttsdk.RegisterTrcshTalkServiceServer(server, &diagnosticsServiceServer{})
 	}
 	proxyDiagnosticForwarder      = forwardToHubClient
 	localModelRoutePromptBuilder  = defaultLocalModelRoutePromptBuilder
 	localModelRouteNormalizer     = defaultLocalModelRouteNormalizer
-	localModelRoutePromptResolver func(prompt string) (string, bool)
+	localModelRoutePromptResolver = defaultRouter.ResolveLoggingPrompt
 	localModelRouteTranslator     func(messageID string, routingResults string) (*LocalModelRouteExecution, error)
-	localModelInputTranslator     = translateInputWithLocalModel
-	localModelOutputTranslator    = translateOutputWithLocalModel
-	localModelReadyHook           = func(*tccore.ConfigContext) error { return nil }
+	localModelRouteAuthorizer     = defaultLocalModelRouteAuthorizer
+	localModelRouteExecutor       func(context.Context, *LocalModelRouteExecution) (string, error)
+	chatPromptExecutor            func(context.Context, string, string) (string, error)
+	localModelReadyHook           = func(*tccore.ConfigContext) error { return defaultRouter.Train() }
+	localGPUAvailable             = func() (bool, error) { return false, nil }
 )
 
 const (
@@ -94,12 +98,14 @@ type proxyRequestEnvelope struct {
 	messageID         string
 	targetPlugins     []string
 	serializedRequest string
+	region            string
 }
 
 type proxyResponseTracker struct {
 	mu        sync.Mutex
 	expected  int
 	responses []string
+	sources   map[string]struct{}
 	complete  chan struct{}
 	closed    bool
 }
@@ -116,10 +122,25 @@ func (tracker *proxyResponseTracker) setExpected(expected int) {
 }
 
 func (tracker *proxyResponseTracker) addResponse(response string) bool {
+	return tracker.addResponseFromSource("", response)
+}
+
+func (tracker *proxyResponseTracker) addResponseFromSource(source, response string) bool {
 	tracker.mu.Lock()
 	defer tracker.mu.Unlock()
+	if source != "" {
+		if _, exists := tracker.sources[source]; exists {
+			return true
+		}
+	}
 	if tracker.closed {
 		return false
+	}
+	if source != "" {
+		if tracker.sources == nil {
+			tracker.sources = make(map[string]struct{})
+		}
+		tracker.sources[source] = struct{}{}
 	}
 	tracker.responses = append(tracker.responses, response)
 	tracker.completeIfReady()
@@ -142,6 +163,12 @@ func (tracker *proxyResponseTracker) firstResponse() string {
 	return tracker.responses[0]
 }
 
+func (tracker *proxyResponseTracker) allResponses() []string {
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	return append([]string(nil), tracker.responses...)
+}
+
 type proxyRequestBroker struct {
 	mu             sync.Mutex
 	queues         map[string][]*proxyRequestEnvelope
@@ -154,9 +181,11 @@ type proxyRequestBroker struct {
 type hubClientHost struct {
 	supportedPlugins  map[string]struct{}
 	statefulSetID     string
+	podID             string
 	lastSeen          time.Time
 	activePolls       int
 	directiveVersions map[string]uint64
+	region            string
 }
 
 type proxyDirective struct {
@@ -184,8 +213,12 @@ func newProxyRequestBroker() *proxyRequestBroker {
 	}
 }
 
-func hubClientDeliveryKey(statefulSetID string, podID string) string {
-	return strings.TrimSpace(statefulSetID) + "/" + strings.TrimSpace(podID)
+func hubClientDeliveryKey(statefulSetID string, podID string, regions ...string) string {
+	key := strings.TrimSpace(statefulSetID) + "/" + strings.TrimSpace(podID)
+	if len(regions) > 0 && strings.TrimSpace(regions[0]) != "" {
+		key = strings.TrimSpace(regions[0]) + "/" + key
+	}
+	return key
 }
 
 func proxyRequestQueueKey(targetPlugins []string) string {
@@ -200,13 +233,33 @@ func proxyRequestQueueKey(targetPlugins []string) string {
 func (broker *proxyRequestBroker) enqueue(request *proxyRequestEnvelope) {
 	broker.mu.Lock()
 	defer broker.mu.Unlock()
-	key := proxyRequestQueueKey(request.targetPlugins)
+	key := request.region + ":" + proxyRequestQueueKey(request.targetPlugins)
 	broker.queues[key] = append(broker.queues[key], request)
 	close(broker.changed)
 	broker.changed = make(chan struct{})
 }
 
-func (broker *proxyRequestBroker) enqueueFanout(request *proxyRequestEnvelope) int {
+func (broker *proxyRequestBroker) removeQueued(request *proxyRequestEnvelope) {
+	broker.mu.Lock()
+	defer broker.mu.Unlock()
+	for _, queues := range []map[string][]*proxyRequestEnvelope{broker.queues, broker.deliveryQueues} {
+		for key, queue := range queues {
+			remaining := queue[:0]
+			for _, pending := range queue {
+				if pending != request {
+					remaining = append(remaining, pending)
+				}
+			}
+			if len(remaining) == 0 {
+				delete(queues, key)
+			} else {
+				queues[key] = remaining
+			}
+		}
+	}
+}
+
+func (broker *proxyRequestBroker) enqueueFanout(request *proxyRequestEnvelope, hasLocal bool) int {
 	broker.mu.Lock()
 	defer broker.mu.Unlock()
 
@@ -217,14 +270,14 @@ func (broker *proxyRequestBroker) enqueueFanout(request *proxyRequestEnvelope) i
 			delete(broker.deliveryQueues, deliveryKey)
 			continue
 		}
-		if !proxyRequestSupported(request.targetPlugins, host.supportedPlugins) {
+		if !proxyRequestSupported(request.targetPlugins, host.supportedPlugins) || request.region != "" && request.region != host.region {
 			continue
 		}
 		broker.deliveryQueues[deliveryKey] = append(broker.deliveryQueues[deliveryKey], request)
 		deliveries++
 	}
-	if deliveries == 0 {
-		key := proxyRequestQueueKey(request.targetPlugins)
+	if deliveries == 0 && !hasLocal {
+		key := request.region + ":" + proxyRequestQueueKey(request.targetPlugins)
 		broker.queues[key] = append(broker.queues[key], request)
 	}
 	close(broker.changed)
@@ -262,8 +315,8 @@ func (broker *proxyRequestBroker) enqueueToPod(targetKernelID string, request *p
 			delete(broker.deliveryQueues, candidateKey)
 			continue
 		}
-		_, podID, found := strings.Cut(candidateKey, "/")
-		if !found || !proxyRequestSupported(request.targetPlugins, host.supportedPlugins) || !kernelIDMatchesPod(targetKernelID, podID) {
+		if !proxyRequestSupported(request.targetPlugins, host.supportedPlugins) || !kernelIDMatchesPod(targetKernelID, host.podID) ||
+			request.region != "" && request.region != host.region {
 			continue
 		}
 		if deliveryKey != "" {
@@ -289,17 +342,21 @@ func (broker *proxyRequestBroker) registerHost(hostID string, statefulSetID stri
 	broker.registerHostLocked(hostID, statefulSetID, supportedPlugins)
 }
 
-func (broker *proxyRequestBroker) registerHostLocked(hostID string, statefulSetID string, supportedPlugins map[string]struct{}) string {
+func (broker *proxyRequestBroker) registerHostLocked(hostID string, statefulSetID string, supportedPlugins map[string]struct{}, regions ...string) string {
 	if hostID == "" || statefulSetID == "" || len(supportedPlugins) == 0 {
 		return ""
 	}
-	deliveryKey := hubClientDeliveryKey(statefulSetID, hostID)
+	deliveryKey := hubClientDeliveryKey(statefulSetID, hostID, regions...)
 	host := broker.hosts[deliveryKey]
 	if host.directiveVersions == nil {
 		host.directiveVersions = make(map[string]uint64)
 	}
 	host.supportedPlugins = supportedPlugins
 	host.statefulSetID = statefulSetID
+	host.podID = hostID
+	if len(regions) > 0 {
+		host.region = regions[0]
+	}
 	host.lastSeen = time.Now()
 	for directiveKey, directive := range broker.directives {
 		if proxyRequestSupported(directive.request.targetPlugins, supportedPlugins) && host.directiveVersions[directiveKey] < directive.version {
@@ -313,10 +370,10 @@ func (broker *proxyRequestBroker) registerHostLocked(hostID string, statefulSetI
 	return deliveryKey
 }
 
-func (broker *proxyRequestBroker) beginHostPoll(hostID string, statefulSetID string, supportedPlugins map[string]struct{}) string {
+func (broker *proxyRequestBroker) beginHostPoll(hostID string, statefulSetID string, supportedPlugins map[string]struct{}, regions ...string) string {
 	broker.mu.Lock()
 	defer broker.mu.Unlock()
-	deliveryKey := broker.registerHostLocked(hostID, statefulSetID, supportedPlugins)
+	deliveryKey := broker.registerHostLocked(hostID, statefulSetID, supportedPlugins, regions...)
 	if deliveryKey != "" {
 		host := broker.hosts[deliveryKey]
 		host.activePolls++
@@ -377,8 +434,8 @@ func (broker *proxyRequestBroker) enqueueDirective(directiveKey string, request 
 	return deliveries
 }
 
-func (broker *proxyRequestBroker) dequeue(ctx context.Context, hostID string, statefulSetID string, supportedPlugins map[string]struct{}) (*proxyRequestEnvelope, error) {
-	deliveryKey := hubClientDeliveryKey(statefulSetID, hostID)
+func (broker *proxyRequestBroker) dequeue(ctx context.Context, hostID string, statefulSetID string, supportedPlugins map[string]struct{}, regions ...string) (*proxyRequestEnvelope, error) {
+	deliveryKey := hubClientDeliveryKey(statefulSetID, hostID, regions...)
 	for {
 		broker.mu.Lock()
 		if deliveryQueue := broker.deliveryQueues[deliveryKey]; len(deliveryQueue) > 0 {
@@ -392,7 +449,8 @@ func (broker *proxyRequestBroker) dequeue(ctx context.Context, hostID string, st
 			return request, nil
 		}
 		for key, queue := range broker.queues {
-			if len(queue) == 0 || !proxyRequestSupported(queue[0].targetPlugins, supportedPlugins) {
+			if len(queue) == 0 || !proxyRequestSupported(queue[0].targetPlugins, supportedPlugins) ||
+				queue[0].region != "" && queue[0].region != broker.hosts[deliveryKey].region {
 				continue
 			}
 			request := queue[0]
@@ -446,6 +504,10 @@ func SetLocalModelRoutePromptBuilder(builder func(prompt string) []chat.Turn) {
 
 // SetLocalModelRoutePromptResolver handles prompts that have a deterministic routing plan without model inference.
 func SetLocalModelRoutePromptResolver(resolver func(prompt string) (string, bool)) {
+	if resolver == nil {
+		localModelRoutePromptResolver = defaultRouter.ResolveLoggingPrompt
+		return
+	}
 	localModelRoutePromptResolver = resolver
 }
 
@@ -463,22 +525,27 @@ func SetLocalModelRouteTranslator(translator func(messageID string, routingResul
 	localModelRouteTranslator = translator
 }
 
-// SetLocalModelInputTranslator overrides language detection and input translation.
-func SetLocalModelInputTranslator(translator func(context.Context, string) (englishText string, language string, err error)) {
-	if translator == nil {
-		localModelInputTranslator = translateInputWithLocalModel
-		return
-	}
-	localModelInputTranslator = translator
+func SetLocalModelRouteExecutor(executor func(context.Context, *LocalModelRouteExecution) (string, error)) {
+	localModelRouteExecutor = executor
 }
 
-// SetLocalModelOutputTranslator overrides translation of user-facing results.
-func SetLocalModelOutputTranslator(translator func(context.Context, string, string) (string, error)) {
-	if translator == nil {
-		localModelOutputTranslator = translateOutputWithLocalModel
+func SetChatPromptExecutor(executor func(context.Context, string, string) (string, error)) {
+	chatPromptExecutor = executor
+}
+
+var chatMessageHandler func(*tccore.ChatMsg) bool
+
+func SetChatMessageHandler(handler func(*tccore.ChatMsg) bool) {
+	chatMessageHandler = handler
+}
+
+// SetLocalModelRouteAuthorizer validates a normalized routing result before it is executed.
+func SetLocalModelRouteAuthorizer(authorizer func(ctx context.Context, routingResults string) error) {
+	if authorizer == nil {
+		localModelRouteAuthorizer = defaultLocalModelRouteAuthorizer
 		return
 	}
-	localModelOutputTranslator = translator
+	localModelRouteAuthorizer = authorizer
 }
 
 // SetLocalModelReadyHook registers a callback that runs after the local model has loaded.
@@ -541,21 +608,10 @@ func executeLocalizedLocalModelRoute(ctx context.Context, messageID string, prom
 	if err != nil {
 		return "", err
 	}
-	if isEnglishLanguage(sourceLanguage) {
-		englishPrompt = strings.TrimSpace(prompt)
-	}
-	routingResults, err := routeEnglishPrompt(ctx, englishPrompt)
-	if err != nil {
+	if err := localModelRouteAuthorizer(ctx, routingResults); err != nil {
 		return "", err
 	}
-	results, err := executeLocalModelRoutingResults(ctx, messageID, routingResults, translate)
-	if err != nil {
-		return "", err
-	}
-	if isEnglishLanguage(sourceLanguage) || !isKnownSourceLanguage(sourceLanguage) || strings.TrimSpace(results) == "" || isJSONResult(results) {
-		return results, nil
-	}
-	return localModelOutputTranslator(ctx, results, sourceLanguage)
+	return executeLocalModelRoutingResults(ctx, messageID, routingResults, translate)
 }
 
 func executeLocalModelRoutingResults(ctx context.Context, messageID string, routingResults string, translate func(messageID string, routingResults string) (*LocalModelRouteExecution, error)) (string, error) {
@@ -574,6 +630,9 @@ func executeLocalModelRoutingResults(ctx context.Context, messageID string, rout
 	}
 	if strings.TrimSpace(execution.MessageID) == "" {
 		execution.MessageID = messageID
+	}
+	if localModelRouteExecutor != nil {
+		return localModelRouteExecutor(ctx, execution)
 	}
 	return EnqueueProxyRequest(ctx, execution.MessageID, execution.TargetPlugins, execution.SerializedRequest)
 }
@@ -696,6 +755,13 @@ func ValidateIncomingTTBToken(ctx context.Context) error {
 	return validateIncomingTTBToken(ctx)
 }
 
+func AuthenticateIncoming(ctx context.Context) (context.Context, error) {
+	if identity.HasElevatedUserAuthorization(ctx) {
+		return ctx, nil
+	}
+	return trcshtalkcommon.AuthenticateIncoming(ctx, validateIncomingTTBToken, trcshtalkcommon.ConfiguredOIDCIDTokenValidator(configContext))
+}
+
 func promptFromDiagnosticRequest(req *ttsdk.DiagnosticRequest) string {
 	if req == nil {
 		return ""
@@ -704,11 +770,22 @@ func promptFromDiagnosticRequest(req *ttsdk.DiagnosticRequest) string {
 }
 
 func defaultLocalModelRoutePromptBuilder(prompt string) []chat.Turn {
-	return []chat.Turn{{Role: "user", Content: strings.TrimSpace(prompt)}}
+	return defaultRouter.BuildTurns(prompt)
 }
 
 func defaultLocalModelRouteNormalizer(raw string) (string, error) {
-	return strings.TrimSpace(raw), nil
+	return defaultRouter.NormalizeResponse(raw)
+}
+
+func defaultLocalModelRouteAuthorizer(ctx context.Context, routingResults string) error {
+	plan, err := defaultRouter.ParsePlan(routingResults)
+	if err != nil {
+		return err
+	}
+	if plan.LoggingAction == "" {
+		return nil
+	}
+	return trcshtalkcommon.RequireElevatedUserAuthorization(ctx)
 }
 
 func localModelActiveCount() string {
@@ -786,6 +863,11 @@ func hubClientStatefulSetFromIncomingContext(ctx context.Context) string {
 	return ""
 }
 
+// IsHubClientRequest reports whether an incoming request has complete TrcshTalk hub client registration metadata.
+func IsHubClientRequest(ctx context.Context) bool {
+	return hubClientPodFromIncomingContext(ctx) != "" && hubClientStatefulSetFromIncomingContext(ctx) != "" && len(supportedPluginsFromIncomingContext(ctx)) > 0
+}
+
 func targetPluginsForRequest(req *ttsdk.DiagnosticRequest) ([]string, bool) {
 	targetPlugins := make([]string, 0, len(req.GetDiagnostics()))
 	seen := map[string]struct{}{}
@@ -823,49 +905,141 @@ func proxyRequestSupported(targetPlugins []string, supportedPlugins map[string]s
 }
 
 // EnqueueProxyRequest queues an SDK-neutral serialized request and waits for its response.
+func ConnectedProxyPods(ctx context.Context, targetPlugins []string) []string {
+	proxyRequests.mu.Lock()
+	defer proxyRequests.mu.Unlock()
+	region := trcshtalkcommon.TargetRegion(ctx)
+	var pods []string
+	for _, host := range proxyRequests.hosts {
+		if host.activePolls == 0 && time.Since(host.lastSeen) > 2*hubClientRequestTimeout ||
+			region != "" && host.region != region || !proxyRequestSupported(targetPlugins, host.supportedPlugins) {
+			continue
+		}
+		pods = append(pods, host.podID)
+	}
+	sort.Strings(pods)
+	return pods
+}
+
 func EnqueueProxyRequest(ctx context.Context, messageID string, targetPlugins []string, serializedRequest string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if local := localDiagnosticHandler(ctx, targetPlugins); local != nil {
+		if configContext != nil && configContext.Log != nil {
+			configContext.Log.Printf("vico dispatching local diagnostic: routing_id=%s targets=%s", tccore.SanitizeForLogging(messageID), tccore.SanitizeForLogging(strings.Join(targetPlugins, ",")))
+		}
+		return local(ctx, messageID, serializedRequest)
+	}
+	responses, err := EnqueueProxyRequestReplies(ctx, messageID, targetPlugins, serializedRequest)
+	if err != nil {
+		return "", err
+	}
+	if len(responses) == 0 {
+		return "", nil
+	}
+	return responses[0], nil
+}
+
+func EnqueueProxyRequestReplies(ctx context.Context, messageID string, targetPlugins []string, serializedRequest string) ([]string, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	responseTracker := newProxyResponseTracker()
-	proxyReplies.Store(messageID, responseTracker)
-	defer proxyReplies.Delete(messageID)
+	if _, loaded := proxyReplies.LoadOrStore(messageID, responseTracker); loaded {
+		return nil, status.Error(codes.AlreadyExists, "diagnostic message ID is already in use")
+	}
+	defer proxyReplies.CompareAndDelete(messageID, responseTracker)
 	envelope := &proxyRequestEnvelope{
 		messageID:         messageID,
 		targetPlugins:     append([]string(nil), targetPlugins...),
 		serializedRequest: serializedRequest,
 	}
+	defer proxyRequests.removeQueued(envelope)
 
 	select {
 	case <-ctx.Done():
-		return "", ctx.Err()
+		return nil, ctx.Err()
 	default:
 	}
-	deliveries := proxyRequests.enqueueFanout(envelope)
+	local := localDiagnosticHandler(ctx, targetPlugins)
+	envelope.region = trcshtalkcommon.TargetRegion(ctx)
+	deliveries := proxyRequests.enqueueFanout(envelope, local != nil)
+	if local != nil {
+		deliveries++
+	}
+	if configContext != nil && configContext.Log != nil {
+		remoteDeliveries := deliveries
+		if local != nil {
+			remoteDeliveries--
+		}
+		configContext.Log.Printf("vico queued diagnostic: routing_id=%s targets=%s eligible_hubclients=%d local=%t", tccore.SanitizeForLogging(messageID), tccore.SanitizeForLogging(strings.Join(targetPlugins, ",")), remoteDeliveries, local != nil)
+	}
 	if deliveries == 0 {
 		deliveries = 1
 	}
 	responseTracker.setExpected(deliveries)
+	localErrors := make(chan error, 1)
+	if local != nil {
+		go func() {
+			result, err := local(ctx, messageID, serializedRequest)
+			if err != nil {
+				localErrors <- err
+				return
+			}
+			responseTracker.addResponse(result)
+		}()
+	}
 
 	select {
+	case err := <-localErrors:
+		return nil, err
 	case <-responseTracker.complete:
-		return decodeProxyDiagnosticResponse(responseTracker.firstResponse()), nil
+		responses := responseTracker.allResponses()
+		for index, response := range responses {
+			responses[index] = decodeProxyDiagnosticResponse(response)
+		}
+		return responses, nil
 	case <-ctx.Done():
-		return "", ctx.Err()
+		return nil, ctx.Err()
 	}
 }
 
 // EnqueueProxyRequestToPod sends a request to exactly one connected pod identified
 // by its kernel ID. Empty targets use EnqueueProxyRequest fan-out.
 func EnqueueProxyRequestToPod(ctx context.Context, messageID string, targetKernelID string, targetPlugins []string, serializedRequest string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if strings.TrimSpace(targetKernelID) == "" {
 		return EnqueueProxyRequest(ctx, messageID, targetPlugins, serializedRequest)
 	}
+	if trcshtalkcommon.TargetRegion(ctx) == "" {
+		md, _ := metadata.FromIncomingContext(ctx)
+		regions := md.Get(trcshtalkcommon.HubClientRegionMetadataKey)
+		if len(regions) == 1 && strings.TrimSpace(regions[0]) != "" {
+			ctx = trcshtalkcommon.WithTargetRegion(ctx, trcshtalkcommon.NormalizeRegion(regions[0]))
+		}
+	}
+	if configContext != nil && configContext.KernelID != "" && kernelIDMatchesPod(targetKernelID, configContext.KernelID) {
+		if local := localDiagnosticHandler(ctx, targetPlugins); local != nil {
+			return local(ctx, messageID, serializedRequest)
+		}
+	}
 	responseTracker := newProxyResponseTracker()
 	responseTracker.setExpected(1)
-	proxyReplies.Store(messageID, responseTracker)
-	defer proxyReplies.Delete(messageID)
+	if _, loaded := proxyReplies.LoadOrStore(messageID, responseTracker); loaded {
+		return "", status.Error(codes.AlreadyExists, "diagnostic message ID is already in use")
+	}
+	defer proxyReplies.CompareAndDelete(messageID, responseTracker)
 	envelope := &proxyRequestEnvelope{
 		messageID:         messageID,
 		targetPlugins:     append([]string(nil), targetPlugins...),
 		serializedRequest: serializedRequest,
+		region:            trcshtalkcommon.TargetRegion(ctx),
+	}
+	defer proxyRequests.removeQueued(envelope)
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	if err := proxyRequests.enqueueToPod(targetKernelID, envelope); err != nil {
 		return "", err
@@ -898,11 +1072,16 @@ func DequeueProxyRequest(ctx context.Context) (string, error) {
 	supportedPlugins := supportedPluginsFromIncomingContext(ctx)
 	podID := hubClientPodFromIncomingContext(ctx)
 	statefulSetID := hubClientStatefulSetFromIncomingContext(ctx)
-	deliveryKey := proxyRequests.beginHostPoll(podID, statefulSetID, supportedPlugins)
+	md, _ := metadata.FromIncomingContext(ctx)
+	region := strings.TrimSpace(strings.Join(md.Get(trcshtalkcommon.HubClientRegionMetadataKey), ""))
+	deliveryKey := proxyRequests.beginHostPoll(podID, statefulSetID, supportedPlugins, region)
 	defer proxyRequests.endHostPoll(deliveryKey)
-	proxyRequest, err := proxyRequests.dequeue(ctx, podID, statefulSetID, supportedPlugins)
+	proxyRequest, err := proxyRequests.dequeue(ctx, podID, statefulSetID, supportedPlugins, region)
 	if err != nil {
 		return "", err
+	}
+	if configContext != nil && configContext.Log != nil {
+		configContext.Log.Printf("vico dequeued diagnostic: routing_id=%s pod_id=%s targets=%s", tccore.SanitizeForLogging(proxyRequest.messageID), tccore.SanitizeForLogging(podID), tccore.SanitizeForLogging(strings.Join(proxyRequest.targetPlugins, ",")))
 	}
 	return proxyRequest.serializedRequest, nil
 }
@@ -919,11 +1098,28 @@ func EnqueueProxyDirective(directiveKey string, messageID string, targetPlugins 
 
 // PostProxyResponse records a queued request response by message ID.
 func PostProxyResponse(messageID string, result string) bool {
+	return postProxyResponseFromSource(messageID, result, "")
+}
+
+func PostProxyResponseFromHost(ctx context.Context, messageID, result string) bool {
+	source := ""
+	if pod, stateful := hubClientPodFromIncomingContext(ctx), hubClientStatefulSetFromIncomingContext(ctx); pod != "" && stateful != "" {
+		md, _ := metadata.FromIncomingContext(ctx)
+		source = hubClientDeliveryKey(stateful, pod, strings.Join(md.Get(trcshtalkcommon.HubClientRegionMetadataKey), ""))
+	}
+	return postProxyResponseFromSource(messageID, result, source)
+}
+
+func postProxyResponseFromSource(messageID, result, source string) bool {
 	responseTrackerValue, ok := proxyReplies.Load(messageID)
 	if !ok {
 		return false
 	}
-	return responseTrackerValue.(*proxyResponseTracker).addResponse(result)
+	accepted := responseTrackerValue.(*proxyResponseTracker).addResponseFromSource(source, result)
+	if configContext != nil && configContext.Log != nil {
+		configContext.Log.Printf("vico received diagnostic reply: routing_id=%s accepted=%t", tccore.SanitizeForLogging(messageID), accepted)
+	}
+	return accepted
 }
 
 // IsHubClientBroadcast reports whether a data payload uses trcshtalk's broadcast message ID.
@@ -977,11 +1173,15 @@ func dequeueProxyRequest(ctx context.Context, req *ttsdk.DiagnosticRequest) (*tt
 	return &ttsdk.DiagnosticResponse{MessageId: req.GetMessageId(), Results: serializedRequest}, nil
 }
 
-func postProxyResponse(req *ttsdk.DiagnosticRequest) (*ttsdk.DiagnosticResponse, bool) {
+func postProxyResponse(req *ttsdk.DiagnosticRequest, contexts ...context.Context) (*ttsdk.DiagnosticResponse, bool) {
 	if len(req.GetData()) == 0 {
 		return nil, false
 	}
-	if !PostProxyResponse(req.GetMessageId(), req.GetData()[0]) {
+	ctx := context.Background()
+	if len(contexts) > 0 {
+		ctx = contexts[0]
+	}
+	if !PostProxyResponseFromHost(ctx, req.GetMessageId(), req.GetData()[0]) {
 		return nil, false
 	}
 	return &ttsdk.DiagnosticResponse{MessageId: req.GetMessageId(), Results: "Response posted"}, true
@@ -1064,23 +1264,30 @@ func isHubClientPoll(req *ttsdk.DiagnosticRequest) bool {
 
 // Runs Vico diagnostics for the shared trcshtalk RPC contract.
 func (s *diagnosticsServiceServer) RunDiagnostics(ctx context.Context, req *ttsdk.DiagnosticRequest) (*ttsdk.DiagnosticResponse, error) {
-	if err := validateIncomingTTBToken(ctx); err != nil {
-		if configContext != nil {
-			configContext.Log.Printf("Rejecting RunDiagnostics request: %v", err)
-		}
-		return nil, status.Error(codes.Unauthenticated, "invalid talkback token")
+	var err error
+	ctx, err = AuthenticateIncoming(ctx)
+	if err != nil {
+		return nil, err
 	}
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "missing diagnostic request")
 	}
 	if IsHubClientBroadcast(req.GetMessageId(), req.GetData()) {
+		if identity.HasElevatedUserAuthorization(ctx) {
+			return nil, status.Error(codes.PermissionDenied, "broadcasts require workload authentication")
+		}
 		if err := RelayHubClientBroadcast(req.GetMessageId(), req.GetData()); err != nil {
 			return nil, status.Error(codes.Unavailable, err.Error())
 		}
 		return &ttsdk.DiagnosticResponse{MessageId: req.GetMessageId(), Results: "Broadcast relayed"}, nil
 	}
-	if response, handled := postProxyResponse(req); handled {
-		return response, nil
+	if identity.HasElevatedUserAuthorization(ctx) && isHubClientPoll(req) {
+		return nil, status.Error(codes.PermissionDenied, "polls and replies require workload authentication")
+	}
+	if !identity.HasElevatedUserAuthorization(ctx) {
+		if response, handled := postProxyResponse(req, ctx); handled {
+			return response, nil
+		}
 	}
 	if isHubClientPoll(req) {
 		return dequeueProxyRequest(ctx, req)
@@ -1101,6 +1308,9 @@ func (s *diagnosticsServiceServer) RunDiagnostics(ctx context.Context, req *ttsd
 		if configContext != nil {
 			configContext.Log.Printf("vico RunDiagnostics failed: %s\n", tccore.SanitizeForLogging(err.Error()))
 		}
+		if status.Code(err) == codes.FailedPrecondition {
+			return nil, err
+		}
 		send_err(err)
 		return nil, status.Error(codes.Unavailable, "vico local model unavailable")
 	}
@@ -1119,6 +1329,17 @@ func initLocalModel() error {
 	closeLocalModel()
 	if configContext == nil || configContext.Config == nil {
 		return errors.New("missing config context")
+	}
+
+	if !plugincoreopts.BuildOptions.IsPluginHardwired() {
+		available, err := localGPUAvailable()
+		if err != nil {
+			return fmt.Errorf("check Vico GPU availability: %w", err)
+		}
+		if !available {
+			configContext.Log.Println("vico has no accessible CUDA GPU; direct-query mode enabled, model loading and natural-language processing disabled")
+			return nil
+		}
 	}
 
 	modelPath := ""
@@ -1309,7 +1530,18 @@ func InitServer(port int, certBytes []byte, keyBytes []byte) (net.Listener, *grp
 	if err != nil {
 		return nil, nil, err
 	}
-	return lis, grpc.NewServer(grpc.Creds(creds)), nil
+	return lis, grpc.NewServer(grpc.Creds(creds), grpc.UnaryInterceptor(
+		func(ctx context.Context, request any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+			if strings.HasPrefix(info.FullMethod, "/grpc.health.v1.Health/") {
+				return handler(ctx, request)
+			}
+			ctx, err := AuthenticateIncoming(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return handler(ctx, request)
+		},
+	)), nil
 }
 
 func startCore(pluginName string, registerFn func(grpcServer *grpc.Server)) (string, *grpc.Server, *tccore.TTDINode, error) {
@@ -1349,12 +1581,12 @@ func startCore(pluginName string, registerFn func(grpcServer *grpc.Server)) (str
 	}
 
 	grpc_health_v1.RegisterHealthServer(gServer, health.NewServer())
+	trcshtalkcommon.RegisterHubCommandService(gServer, configContext, validateIncomingTTBToken)
 	if registerFn != nil {
 		registerFn(gServer)
 	}
 	configContext.Log.Printf("server listening at %v\n", lis.Addr())
 	go func(l net.Listener) {
-		*configContext.CmdSenderChan <- tccore.KernelCmd{PluginName: pluginName, Command: tccore.PLUGIN_EVENT_START}
 		if err := gServer.Serve(l); err != nil {
 			configContext.Log.Println("Failed to serve:", err)
 			send_err(err)
@@ -1501,7 +1733,10 @@ func routeEnglishPrompt(ctx context.Context, prompt string) (string, error) {
 			return routingResults, nil
 		}
 	}
-	rawResponse, err := queryLocalModelWithContext(ctx, localModelRoutePromptBuilder(prompt))
+	if localModel == nil {
+		return "", status.Error(codes.FailedPrecondition, "vico natural-language processing is unavailable; use direct queries")
+	}
+	rawResponse, err := queryLocalModelWithTurns(localModelRoutePromptBuilder(prompt))
 	if err != nil {
 		return "", err
 	}
@@ -1686,6 +1921,9 @@ func isJSONResult(result string) bool {
 func chatReceiver(chatReceiverChan chan *tccore.ChatMsg) {
 	for {
 		event := <-chatReceiverChan
+		if chatMessageHandler != nil && chatMessageHandler(event) {
+			continue
+		}
 		switch {
 		case event == nil:
 			continue
@@ -1714,17 +1952,46 @@ func chatReceiver(chatReceiverChan chan *tccore.ChatMsg) {
 			}(event, targetPlugin)
 		case extractPrompt(event) != "":
 			prompt := extractPrompt(event)
-			configContext.Log.Println("vico local model request")
-			messageID := fmt.Sprintf("vico:%d", time.Now().UnixNano())
-			if event.RoutingId != nil && strings.TrimSpace(*event.RoutingId) != "" {
-				messageID = strings.TrimSpace(*event.RoutingId)
+			if chatPromptExecutor != nil {
+				go func(event *tccore.ChatMsg, prompt string) {
+					messageID := fmt.Sprintf("vico:%d", time.Now().UnixNano())
+					if event.RoutingId != nil && strings.TrimSpace(*event.RoutingId) != "" {
+						messageID = *event.RoutingId
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), hubClientRequestTimeout)
+					defer cancel()
+					response, err := chatPromptExecutor(ctx, messageID, prompt)
+					if err != nil {
+						configContext.Log.Printf("vico query failed: %s", tccore.SanitizeForLogging(err.Error()))
+						response = "Vico query failed: " + err.Error()
+					}
+					event.Response = &response
+					*configContext.ChatSenderChan <- event
+				}(event, prompt)
+				continue
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), localModelRouteTimeout)
-			response, err := executeLocalizedLocalModelRoute(ctx, messageID, prompt, localModelRouteTranslator)
-			cancel()
+			configContext.Log.Println("vico local model request")
+			response, err := queryLocalModelForRouting(prompt)
 			if err != nil {
 				configContext.Log.Printf("vico local model request failed: %s\n", tccore.SanitizeForLogging(err.Error()))
 				response = "Vico local model unavailable."
+				if status.Code(err) == codes.FailedPrecondition {
+					response = status.Convert(err).Message()
+				}
+			} else if localModelRouteTranslator != nil {
+				messageID := fmt.Sprintf("vico:%d", time.Now().UnixNano())
+				if event.RoutingId != nil && strings.TrimSpace(*event.RoutingId) != "" {
+					messageID = strings.TrimSpace(*event.RoutingId)
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), hubClientRequestTimeout)
+				if err = localModelRouteAuthorizer(ctx, response); err == nil {
+					response, err = executeLocalModelRoutingResults(ctx, messageID, response, localModelRouteTranslator)
+				}
+				cancel()
+				if err != nil {
+					configContext.Log.Printf("vico routed diagnostic request failed: %s\n", tccore.SanitizeForLogging(err.Error()))
+					response = "Vico routed diagnostic unavailable."
+				}
 			}
 			(*event).Response = &response
 			*configContext.ChatSenderChan <- event
@@ -1757,13 +2024,16 @@ func start(pluginName string) {
 
 	if err := initLocalModel(); err != nil {
 		configContext.Log.Printf("vico local model startup failed: %s\n", tccore.SanitizeForLogging(err.Error()))
-		// send_err(err)
-	} else if localModel != nil {
+		return
+	}
+	if localModel != nil {
 		if err := localModelReadyHook(configContext); err != nil {
 			configContext.Log.Printf("vico local model ready hook failed: %s\n", tccore.SanitizeForLogging(err.Error()))
+			return
 		}
 		configContext.Log.Printf("vico local model loaded successfully: gpu=%t backend=%s\n", localModel.model.EffectiveBackend() != "cpu", localModel.model.BackendReport())
 	}
+	*configContext.CmdSenderChan <- tccore.KernelCmd{PluginName: pluginName, Command: tccore.PLUGIN_EVENT_START}
 }
 
 func stop(pluginName string) {
@@ -1837,4 +2107,10 @@ func Init(pluginName string, properties *map[string]any) {
 		fmt.Fprintln(os.Stderr, "Missing common config components")
 		return
 	}
+	if validator, ok := identity.OIDCIDTokenValidatorFromProperties(*properties); ok {
+		(*configContext.Config)[identity.OIDCIDTokenValidatorProperty] = validator
+	}
+	trcshtalkcommon.SetHubCommandHandler(func(ctx context.Context, messageID string, data []string) (string, error) {
+		return ExecuteLocalModelRoute(ctx, messageID, "", data, localModelRouteTranslator)
+	})
 }

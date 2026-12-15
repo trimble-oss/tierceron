@@ -10,10 +10,10 @@ import (
 
 	"github.com/trimble-oss/tierceron-core/v2/buildopts/kernelopts"
 	"github.com/trimble-oss/tierceron-core/v2/buildopts/memonly"
-	"github.com/trimble-oss/tierceron-core/v2/buildopts/memprotectopts"
 	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig"
 	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig/cache"
 	"github.com/trimble-oss/tierceron/buildopts/coreopts"
+	"github.com/trimble-oss/tierceron/buildopts/memprotectopts"
 	il "github.com/trimble-oss/tierceron/pkg/trcinit/initlib"
 	eUtils "github.com/trimble-oss/tierceron/pkg/utils"
 	"github.com/trimble-oss/tierceron/pkg/utils/config"
@@ -48,7 +48,10 @@ func CommonMain(envPtr *string,
 	}
 
 	if memonly.IsMemonly() {
-		memprotectopts.MemProtectInit(nil)
+		if err := memprotectopts.MemProtectInit(nil); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return
+		}
 	}
 	var tokenPtr *string = nil
 	var addrPtr *string = nil
@@ -86,6 +89,7 @@ func CommonMain(envPtr *string,
 	logFilePtr := flagset.String("log", "./"+coreopts.BuildOptions.GetFolderPrefix(nil)+"pub.log", "Output path for log files")
 	roleEntityPtr := flagset.String("approle", "configpub.yml", "Name of auth config file - example.yml (optional)")
 	filterTemplatePtr := flagset.String("templateFilter", "", "Specifies which templates to filter")
+	repairMappingsPtr := flagset.Bool("repairMappings", false, "Restore missing template parent mappings using inferred standard links; preserve existing mappings and secret values; requires no concurrent mapping writers")
 
 	// If running from trcshcmd (IsShellCommand), redirect output to io/STDIO in memfs
 	var outWriter io.Writer = os.Stderr
@@ -133,7 +137,10 @@ func CommonMain(envPtr *string,
 	}
 
 	if eUtils.RefLength(addrPtr) > 0 {
-		driverConfig.CoreConfig.TokenCache.SetVaultAddress(addrPtr)
+		if err := driverConfig.CoreConfig.TokenCache.SetVaultAddress(addrPtr); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return
+		}
 	} else {
 		if eUtils.RefLength(driverConfig.CoreConfig.TokenCache.VaultAddressPtr) == 0 {
 			fmt.Fprintln(os.Stderr, "Please set the addr flag")
@@ -171,7 +178,12 @@ func CommonMain(envPtr *string,
 			tokenName := fmt.Sprintf("vault_pub_token_%s", envBasis)
 			tokenNamePtr = &tokenName
 		}
-		driverConfigBase.CoreConfig.TokenCache.AddToken(*tokenNamePtr, tokenPtr)
+		if eUtils.RefLength(tokenPtr) > 0 {
+			if err := driverConfigBase.CoreConfig.TokenCache.AddToken(*tokenNamePtr, tokenPtr); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return
+			}
+		}
 		driverConfig.CoreConfig.CurrentTokenNamePtr = tokenNamePtr
 
 		if eUtils.RefLength(driverConfigBase.CoreConfig.CurrentRoleEntityPtr) > 0 {
@@ -212,7 +224,11 @@ func CommonMain(envPtr *string,
 	eUtils.CheckError(driverConfigBase.CoreConfig, err, true)
 	mod.Env = envBasis
 
-	warn, err := il.UploadTemplateDirectory(nil, driverConfigBase.CoreConfig, mod, *dirPtr, filterTemplatePtr)
+	upload := il.UploadTemplateDirectory
+	if *repairMappingsPtr {
+		upload = il.UploadTemplateDirectoryWithMappingRepair
+	}
+	warn, err := upload(nil, driverConfigBase.CoreConfig, mod, *dirPtr, filterTemplatePtr)
 	if err != nil {
 		if strings.Contains(err.Error(), "x509: certificate") {
 			fmt.Fprintf(outWriter, "Template upload failure %s\n", err.Error())

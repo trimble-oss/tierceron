@@ -22,6 +22,14 @@ import (
 	"gopkg.in/yaml.v2"
 )
 
+func templateServiceAvailable(templatePath, templateService, listedService string, filtered bool) bool {
+	listedService = strings.TrimSuffix(listedService, "/")
+	if filtered {
+		return listedService == templateService
+	}
+	return strings.Contains(templatePath, listedService)
+}
+
 func GenerateSeedSectionFromVaultRaw(driverConfig *config.DriverConfig, templateFromVault bool, templatePaths []string) ([]byte, bool, map[string]any, map[string]map[string]map[string]string, map[string]map[string]map[string]string, string, error) {
 	var wg sync.WaitGroup
 	// Create a local channel for this function call to avoid cross-contamination between multiple invocations
@@ -42,10 +50,6 @@ func GenerateSeedSectionFromVaultRaw(driverConfig *config.DriverConfig, template
 	var sectionPath string
 
 	maxDepth := -1
-	service := ""
-	if len(driverConfig.ServiceFilter) > 0 {
-		service = driverConfig.ServiceFilter[0]
-	}
 
 	// This checks whether indexed section is available in current directory.
 	if len(driverConfig.SectionKey) > 0 && len(driverConfig.ProjectSections) > 0 {
@@ -241,7 +245,7 @@ func GenerateSeedSectionFromVaultRaw(driverConfig *config.DriverConfig, template
 			serviceFound := false
 			var acceptedTemplatePaths []string
 			for _, templatePath := range templatePaths {
-				_, _, _, templatePath = eUtils.GetProjectService(driverConfig, templatePath)
+				_, templateService, _, templatePath := eUtils.GetProjectService(driverConfig, templatePath)
 				_, _, indexed, _ := helperkv.PreCheckEnvironment(mod.Env)
 				// This checks whether a enterprise env has the relevant project otherwise env gets skipped when generating seed files.
 				if (strings.Contains(mod.Env, ".") || len(driverConfig.ProjectSections) > 0) && !serviceFound {
@@ -277,9 +281,7 @@ func GenerateSeedSectionFromVaultRaw(driverConfig *config.DriverConfig, template
 							}
 						}
 						for _, listedService := range serviceSlice {
-							if service == "" && strings.Contains(templatePath, strings.TrimSuffix(listedService, "/")) {
-								serviceFound = true
-							} else if strings.TrimSuffix(listedService, "/") == service {
+							if templateServiceAvailable(templatePath, templateService, listedService, len(driverConfig.ServiceFilter) > 0) {
 								serviceFound = true
 							}
 						}
@@ -328,6 +330,8 @@ func GenerateSeedSectionFromVaultRaw(driverConfig *config.DriverConfig, template
 	}
 
 	// Configure each template in directory
+	var recoveryErr error
+	var recoveryOnce sync.Once
 	for _, templatePath := range templatePaths {
 		wg.Add(1)
 		go func(tp string, multiService bool, dc *config.DriverConfig, cPaths []string, wantCerts bool) {
@@ -390,6 +394,7 @@ func GenerateSeedSectionFromVaultRaw(driverConfig *config.DriverConfig, template
 
 				cds = new(vcutils.ConfigDataStore)
 				goMod.Version = goMod.Version + "***X-Mode"
+				goMod.LatestAvailable = version == "0"
 				if len(dc.CoreConfig.DynamicPathFilter) > 0 {
 					goMod.SectionPath = "super-secrets/" + dc.CoreConfig.DynamicPathFilter
 				} else {
@@ -436,7 +441,12 @@ func GenerateSeedSectionFromVaultRaw(driverConfig *config.DriverConfig, template
 						}
 						cPaths = tempList
 					}
-					cds.Init(dc.CoreConfig, goMod, dc.SecretMode, true, project, false, cPaths, service)
+					if err := cds.Init(dc.CoreConfig, goMod, dc.SecretMode, true, project, false, cPaths, service); errors.Is(err, helperkv.ErrLatestAvailable) {
+						recoveryOnce.Do(func() { recoveryErr = err })
+						goMod.Release()
+						wg.Done()
+						return
+					}
 				}
 				if len(goMod.VersionFilter) >= 1 && strings.Contains(goMod.VersionFilter[len(goMod.VersionFilter)-1], "!=!") {
 					// TODO: should this be before cds.Init???
@@ -489,6 +499,9 @@ func GenerateSeedSectionFromVaultRaw(driverConfig *config.DriverConfig, template
 	// Close the channel to signal the receiver goroutine that no more data is coming
 	// This allows the receiver's range loop to exit cleanly
 	close(templateResultChan)
+	if recoveryErr != nil {
+		return nil, false, nil, nil, nil, "", recoveryErr
+	}
 
 	// Combine values of slice
 	CombineSection(driverConfig.CoreConfig, sliceTemplateSection, maxDepth, templateCombinedSection)
@@ -550,6 +563,9 @@ func GenerateSeedsFromVaultRaw(driverConfig *config.DriverConfig, fromVault bool
 	authYaml, multiService, templateCombinedSection, valueCombinedSection, secretCombinedSection, endPath, generateErr := GenerateSeedSectionFromVaultRaw(driverConfig, fromVault, templatePaths)
 	if generateErr != nil {
 		eUtils.LogErrorObject(driverConfig.CoreConfig, generateErr, false)
+		if errors.Is(generateErr, helperkv.ErrLatestAvailable) {
+			return "", false, "", generateErr
+		}
 		return "", false, "", nil
 	}
 
@@ -563,27 +579,9 @@ func GenerateSeedsFromVaultRaw(driverConfig *config.DriverConfig, fromVault bool
 			return "", false, "", valValidateError
 		}
 
-		encryptSecretErr := xencrypt.SetEncryptionSecret(driverConfig)
-		if encryptSecretErr != nil {
-			eUtils.LogErrorObject(driverConfig.CoreConfig, encryptSecretErr, false)
-			return "", false, "", encryptSecretErr
-		}
-
-		encryption, encryptErr := xencrypt.GetEncryptors(secretCombinedSection)
-		if encryptErr != nil {
-			eUtils.LogErrorObject(driverConfig.CoreConfig, encryptErr, false)
-			return "", false, "", encryptErr
-		}
-
-		if driverConfig.Trcxr {
-			xencrypt.FieldReader(xencrypt.CreateEncryptedReadMap(driverConfig.Trcxe[1]), secretCombinedSection, valueCombinedSection, encryption)
-		} else {
-			fieldChangedMap, encryptedChangedMap, promptErr := xencrypt.PromptUserForFields(driverConfig.Trcxe[0], driverConfig.Trcxe[1], encryption)
-			if promptErr != nil {
-				eUtils.LogErrorObject(driverConfig.CoreConfig, promptErr, false)
-				return "", false, "", promptErr
-			}
-			xencrypt.FieldReplacer(fieldChangedMap, encryptedChangedMap, secretCombinedSection, valueCombinedSection)
+		if err := xencrypt.UpdateSeedFields(driverConfig, secretCombinedSection, valueCombinedSection); err != nil {
+			eUtils.LogErrorObject(driverConfig.CoreConfig, err, false)
+			return "", false, "", err
 		}
 	}
 
@@ -695,6 +693,9 @@ func GenerateSeedsFromVault(ctx config.ProcessContext, configCtx *config.ConfigC
 	endPath, multiService, seedData, errGenerateSeeds := GenerateSeedsFromVaultRaw(driverConfig, templateFromVault, templatePaths)
 	if errGenerateSeeds != nil {
 		eUtils.LogInfo(driverConfig.CoreConfig, errGenerateSeeds.Error())
+		if errors.Is(errGenerateSeeds, helperkv.ErrLatestAvailable) {
+			return nil, errGenerateSeeds
+		}
 		return errGenerateSeeds, nil
 	}
 

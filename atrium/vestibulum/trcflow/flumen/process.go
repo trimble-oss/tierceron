@@ -39,32 +39,54 @@ import (
 	sqle "github.com/dolthub/go-mysql-server/sql"
 )
 
-func rawTrcdbModeEnabled(pluginConfig map[string]any) bool {
-	if pluginConfig == nil {
-		return false
+func trcdbMode(pluginConfig map[string]any, isKernelZ bool) (string, error) {
+	if value, ok := pluginConfig["trcdb_mode"]; ok {
+		mode, ok := value.(string)
+		if !ok || (mode != "full" && mode != "raw" && mode != "sparse") {
+			return "", fmt.Errorf("invalid trcdb_mode: expected full, raw, or sparse")
+		}
+		if mode == "sparse" && !isKernelZ {
+			return "", fmt.Errorf("trcdb_mode sparse requires trcshz")
+		}
+		return mode, nil
 	}
-	rawValue, ok := pluginConfig["raw_trcdb_mode"]
-	if !ok {
-		return false
+	if value, ok := pluginConfig["raw_trcdb_mode"]; ok {
+		var raw bool
+		switch value := value.(type) {
+		case bool:
+			raw = value
+		case string:
+			var err error
+			raw, err = strconv.ParseBool(value)
+			if err != nil {
+				return "", fmt.Errorf("invalid legacy raw_trcdb_mode: %w", err)
+			}
+		default:
+			return "", fmt.Errorf("invalid legacy raw_trcdb_mode")
+		}
+		if raw {
+			return "raw", nil
+		}
 	}
-	switch typed := rawValue.(type) {
-	case bool:
-		return typed
-	case string:
-		enabled, err := strconv.ParseBool(typed)
-		return err == nil && enabled
-	default:
-		return false
-	}
+	return "full", nil
 }
 
 func BootFlowMachine(flowMachineInitContext *flowcore.FlowMachineInitContext, driverConfig *config.DriverConfig, pluginConfig map[string]any, logger *log.Logger) (any, error) {
+	mode, err := trcdbMode(pluginConfig, kernelopts.BuildOptions.IsKernelZ())
+	if err != nil {
+		return nil, err
+	}
+	if logger == nil {
+		logger = driverConfig.CoreConfig.Log
+	}
+	if !strings.Contains(logger.Prefix(), "[trcdb]") && !strings.Contains(logger.Prefix(), "[trcdb:") {
+		logger = log.New(logger.Writer(), "[trcdb]"+logger.Prefix(), logger.Flags())
+	}
 	logger.Println("ProcessFlows begun.")
 	// 1. Get Plugin configurations.
 	var tfmContext *trcflowcore.TrcFlowMachineContext
 	var vault *sys.Vault
 	var goMod *helperkv.Modifier
-	var err error
 
 	_, goMod, vault, err = eUtils.InitVaultMod(driverConfig)
 	if err != nil {
@@ -117,7 +139,6 @@ func BootFlowMachine(flowMachineInitContext *flowcore.FlowMachineInitContext, dr
 			pluginConfig["pluginName"] = pluginNameList[0]
 		}
 		pluginutil.PluginInitNewRelic(driverConfig, cGoMod, pluginConfig)
-		logger = driverConfig.CoreConfig.Log
 
 		deployedUpdateErr := certify.PluginDeployedUpdate(cConfig, cGoMod, cVault, pluginNameList, pluginConfig["certifyPath"].([]string), logger)
 		if deployedUpdateErr != nil {
@@ -135,7 +156,8 @@ func BootFlowMachine(flowMachineInitContext *flowcore.FlowMachineInitContext, dr
 		ShellRunner:               driverConfig.ShellRunner,
 		Env:                       pluginConfig["env"].(string),
 		Id:                        kernelOrdinal,
-		RawTrcdbMode:              rawTrcdbModeEnabled(pluginConfig),
+		RawTrcdbMode:              mode != "full",
+		TrcdbMode:                 mode,
 		IsSupportedFlow:           flowMachineInitContext.IsSupportedFlow,
 		ShouldLoadRow:             flowMachineInitContext.ShouldLoadRow,
 		GetAdditionalFlowsByState: flowMachineInitContext.GetTestFlowsByState, // Chewbacca say what?!?!
@@ -148,6 +170,10 @@ func BootFlowMachine(flowMachineInitContext *flowcore.FlowMachineInitContext, dr
 		DfsChan:                   flowMachineInitContext.DfsChan, // Channel for sending data flow statistics
 		FlowChatMsgSenderChan:     flowMachineInitContext.FlowChatMsgSenderChan,
 	}
+	if flowMachineInitContext.Initialize != nil {
+		flowMachineInitContext.Initialize(tfmContext)
+		pluginConfig["templatePath"] = flowMachineInitContext.GetFlowMachineTemplates()["templatePath"]
+	}
 	projects, services, _ := eUtils.GetProjectServices(nil, pluginConfig["connectionPath"].([]string))
 	var sourceDatabaseConfigs []map[string]any
 	var vaultDatabaseConfig map[string]any
@@ -156,6 +182,9 @@ func BootFlowMachine(flowMachineInitContext *flowcore.FlowMachineInitContext, dr
 	logger.Println("Grabbing configs.")
 	for i := 0; i < len(projects); i++ {
 		eUtils.LogInfo(driverConfig.CoreConfig, fmt.Sprintf("Loading service: %s", services[i]))
+		if mode == "sparse" && services[i] == "Database" {
+			continue
+		}
 
 		var regionValues []string
 
@@ -301,7 +330,7 @@ func BootFlowMachine(flowMachineInitContext *flowcore.FlowMachineInitContext, dr
 	if !rawTrcdbMode {
 		businessFlows = flowMachineInitContext.GetFilteredBusinessFlows(kernelOrdinal)
 	} else {
-		logger.Println("raw_trcdb_mode enabled; skipping business flow startup")
+		logger.Printf("trcdb_mode=%s; skipping business flow startup", mode)
 	}
 
 	for _, enhancement := range businessFlows {
@@ -351,7 +380,7 @@ func BootFlowMachine(flowMachineInitContext *flowcore.FlowMachineInitContext, dr
 	if !rawTrcdbMode {
 		extensionAuthComponents = buildopts.BuildOptions.GetExtensionAuthComponents(trcIdentityConfig)
 	} else {
-		logger.Println("raw_trcdb_mode enabled; skipping extensionAuthComponents startup")
+		logger.Printf("trcdb_mode=%s; skipping extensionAuthComponents startup", mode)
 	}
 
 	if len(extensionAuthComponents) > 0 {
@@ -398,6 +427,7 @@ func BootFlowMachine(flowMachineInitContext *flowcore.FlowMachineInitContext, dr
 		Env:                       pluginConfig["env"].(string),
 		Id:                        kernelOrdinal,
 		RawTrcdbMode:              rawTrcdbMode,
+		TrcdbMode:                 mode,
 		IsSupportedFlow:           flowMachineInitContext.IsSupportedFlow,
 		ShouldLoadRow:             flowMachineInitContext.ShouldLoadRow,
 		GetAdditionalFlowsByState: flowMachineInitContext.GetTestFlowsByState,
@@ -453,7 +483,7 @@ func BootFlowMachine(flowMachineInitContext *flowcore.FlowMachineInitContext, dr
 			QueryLock:             &sync.Mutex{},
 			FlowStateLock:         &sync.RWMutex{},
 			PreviousFlowStateLock: &sync.RWMutex{},
-			ReadOnly:              false,
+			ReadOnly:              kernelopts.BuildOptions.IsKernelZ(),
 			Init:                  true,
 			Logger:                tfmContext.DriverConfig.CoreConfig.Log, ContextNotifyChan: make(chan bool, 1), FlowLoadedNotifyChan: bchan.New(1),
 			FlowChatMsgReceiverChan: &flowChatMsgReceiverChan,
@@ -528,7 +558,7 @@ func BootFlowMachine(flowMachineInitContext *flowcore.FlowMachineInitContext, dr
 		flowChatMsgReceiverChan := make(chan *tccore.ChatMsg)
 		// Create a flow-scoped logger with [trcdb] prefix
 		flowLogger := log.New(tfmContext.DriverConfig.CoreConfig.Log.Writer(), fmt.Sprintf("[trcdb:%s]", table.FlowHeader.FlowName()), log.LstdFlags)
-		tfContext := trcflowcore.TrcFlowContext{RemoteDataSource: map[string]any{}, QueryLock: &sync.Mutex{}, FlowStateLock: &sync.RWMutex{}, PreviousFlowStateLock: &sync.RWMutex{}, ReadOnly: false, Init: true, Logger: flowLogger, ContextNotifyChan: make(chan bool, 1), FlowLoadedNotifyChan: bchan.New(1), FlowChatMsgReceiverChan: &flowChatMsgReceiverChan}
+		tfContext := trcflowcore.TrcFlowContext{RemoteDataSource: map[string]any{}, QueryLock: &sync.Mutex{}, FlowStateLock: &sync.RWMutex{}, PreviousFlowStateLock: &sync.RWMutex{}, ReadOnly: kernelopts.BuildOptions.IsKernelZ(), Init: true, Logger: flowLogger, ContextNotifyChan: make(chan bool, 1), FlowLoadedNotifyChan: bchan.New(1), FlowChatMsgReceiverChan: &flowChatMsgReceiverChan}
 		tableFlow := table
 		tfContext.RemoteDataSource["flowStateController"] = flowStateControllerMap[tableFlow.FlowHeader.TableName()]
 		tfContext.RemoteDataSource["flowStateReceiver"] = flowStateReceiverMap[tableFlow.FlowHeader.TableName()]
@@ -609,7 +639,7 @@ func BootFlowMachine(flowMachineInitContext *flowcore.FlowMachineInitContext, dr
 		flowChatMsgReceiverChan := make(chan *tccore.ChatMsg)
 		// Create a flow-scoped logger with [trcdb] prefix
 		flowLogger := log.New(tfmContext.DriverConfig.CoreConfig.Log.Writer(), fmt.Sprintf("[trcdb:%s]", businessFlow.FlowHeader.FlowName()), log.LstdFlags)
-		tfContext := trcflowcore.TrcFlowContext{RemoteDataSource: map[string]any{}, QueryLock: &sync.Mutex{}, FlowStateLock: &sync.RWMutex{}, PreviousFlowStateLock: &sync.RWMutex{}, ReadOnly: false, Init: true, Logger: flowLogger, ContextNotifyChan: make(chan bool, 1), FlowLoadedNotifyChan: bchan.New(1), FlowChatMsgReceiverChan: &flowChatMsgReceiverChan}
+		tfContext := trcflowcore.TrcFlowContext{RemoteDataSource: map[string]any{}, QueryLock: &sync.Mutex{}, FlowStateLock: &sync.RWMutex{}, PreviousFlowStateLock: &sync.RWMutex{}, ReadOnly: kernelopts.BuildOptions.IsKernelZ(), Init: true, Logger: flowLogger, ContextNotifyChan: make(chan bool, 1), FlowLoadedNotifyChan: bchan.New(1), FlowChatMsgReceiverChan: &flowChatMsgReceiverChan}
 		tfContext.FlowHeader = &businessFlow.FlowHeader
 		tfContext.RemoteDataSource["flowStateController"] = flowStateControllerMap[businessFlow.FlowHeader.TableName()]
 		tfContext.RemoteDataSource["flowStateReceiver"] = flowStateReceiverMap[businessFlow.FlowHeader.TableName()]
@@ -647,7 +677,7 @@ func BootFlowMachine(flowMachineInitContext *flowcore.FlowMachineInitContext, dr
 		if !rawTrcdbMode {
 			testFlows = flowMachineInitContext.GetTestFlows()
 		} else {
-			logger.Println("raw_trcdb_mode enabled; skipping testFlows startup")
+			logger.Printf("trcdb_mode=%s; skipping testFlows startup", mode)
 		}
 
 		for _, test := range testFlows {
@@ -658,7 +688,7 @@ func BootFlowMachine(flowMachineInitContext *flowcore.FlowMachineInitContext, dr
 				flowChatMsgReceiverChan := make(chan *tccore.ChatMsg)
 				// Create a flow-scoped logger with [trcdb] prefix
 				flowLogger := log.New(tfmContext.DriverConfig.CoreConfig.Log.Writer(), fmt.Sprintf("[trcdb:%s]", testFlow.FlowHeader.FlowName()), log.LstdFlags)
-				tfContext := trcflowcore.TrcFlowContext{RemoteDataSource: map[string]any{}, QueryLock: &sync.Mutex{}, FlowStateLock: &sync.RWMutex{}, PreviousFlowStateLock: &sync.RWMutex{}, ReadOnly: false, Init: true, Logger: flowLogger, ContextNotifyChan: make(chan bool, 1), FlowLoadedNotifyChan: bchan.New(1), FlowChatMsgReceiverChan: &flowChatMsgReceiverChan}
+				tfContext := trcflowcore.TrcFlowContext{RemoteDataSource: map[string]any{}, QueryLock: &sync.Mutex{}, FlowStateLock: &sync.RWMutex{}, PreviousFlowStateLock: &sync.RWMutex{}, ReadOnly: kernelopts.BuildOptions.IsKernelZ(), Init: true, Logger: flowLogger, ContextNotifyChan: make(chan bool, 1), FlowLoadedNotifyChan: bchan.New(1), FlowChatMsgReceiverChan: &flowChatMsgReceiverChan}
 				tfContext.FlowHeader = &testFlow.FlowHeader
 				var initErr error
 				dc, tfContext.GoMod, tfContext.Vault, initErr = eUtils.InitVaultMod(dc)
@@ -682,11 +712,14 @@ func BootFlowMachine(flowMachineInitContext *flowcore.FlowMachineInitContext, dr
 
 	if !rawTrcdbMode {
 		go func() {
+			tfmContext.DriverConfig.CoreConfig.Log.Println("Preparing to start harbinger")
 			err := BuildFlumeDatabaseInterface(flowMachineInitContext, tfmFlumeContext, tfmContext, goMod, vaultDatabaseConfig, spiralDatabaseConfig, &flowWG)
 			if err != nil {
-				tfmContext.DriverConfig.CoreConfig.Log.Println("Error building flume database interface:", err)
+				tfmContext.DriverConfig.CoreConfig.Log.Println("Harbinger startup preparation failed:", err)
 			}
 		}()
+	} else {
+		logger.Printf("Harbinger startup skipped: trcdb_mode=%s", mode)
 	}
 
 	logger.Println("ProcessFlows complete.")
@@ -734,7 +767,7 @@ func populateArgosSocii(goMod *helperkv.Modifier, driverConfig *config.DriverCon
 }
 
 func BuildFlumeDatabaseInterface(flowMachineInitContext *flowcore.FlowMachineInitContext, tfmFlumeContext *trcflowcore.TrcFlowMachineContext, tfmContext *trcflowcore.TrcFlowMachineContext, goMod *helperkv.Modifier, vaultDatabaseConfig map[string]any, spiralDatabaseConfig map[string]any, flowWG *sync.WaitGroup) error {
-	eUtils.LogInfo(tfmFlumeContext.DriverConfig.CoreConfig, "Waiting for controller initialization...")
+	eUtils.LogInfo(tfmFlumeContext.DriverConfig.CoreConfig, "Harbinger startup checks waiting for controller initialization; no listener start requested yet")
 	tfmFlumeContext.InitConfigWG.Wait()
 	tfmFlumeContext.FlowControllerLock.Lock()
 	tfmFlumeContext.InitConfigWG = nil
@@ -763,14 +796,15 @@ func BuildFlumeDatabaseInterface(flowMachineInitContext *flowcore.FlowMachineIni
 	controllerVaultDatabaseConfig["controller"] = true
 
 	if controllerCheck == 3 {
-		eUtils.LogInfo(tfmFlumeContext.DriverConfig.CoreConfig, "Starting controller interface...")
+		eUtils.LogInfo(tfmFlumeContext.DriverConfig.CoreConfig, "Attempting harbinger controller startup...")
 		controllerVaultDatabaseConfig["vaddress"] = strings.Split(controllerVaultDatabaseConfig["vaddress"].(string), ":")[0]
 		controllerInterfaceErr := harbingeropts.BuildOptions.BuildInterface(flowMachineInitContext, tfmFlumeContext.DriverConfig, goMod, tfmFlumeContext, controllerVaultDatabaseConfig, &TrcDBServerEventListener{TfmContext: tfmFlumeContext})
 		if controllerInterfaceErr != nil {
-			eUtils.LogErrorMessage(tfmFlumeContext.DriverConfig.CoreConfig, "Failed to start up controller database interface:"+controllerInterfaceErr.Error(), false)
+			eUtils.LogErrorMessage(tfmFlumeContext.DriverConfig.CoreConfig, "Harbinger controller startup failed:"+controllerInterfaceErr.Error(), false)
 			return controllerInterfaceErr
 		}
 	} else {
+		eUtils.LogInfo(tfmFlumeContext.DriverConfig.CoreConfig, "Harbinger controller startup skipped: required controller configuration is incomplete")
 		go func(tfC *trcflowcore.TrcFlowMachineContext) {
 			for permUpdate := range tfC.PermissionChan {
 				tableName := permUpdate.TableName
@@ -795,13 +829,14 @@ func BuildFlumeDatabaseInterface(flowMachineInitContext *flowcore.FlowMachineIni
 		if dfsPass, ok := spiralDatabaseConfig["dbpassword"]; ok {
 			vaultDatabaseConfig["dfsPass"] = dfsPass
 		}
-		eUtils.LogInfo(tfmFlumeContext.DriverConfig.CoreConfig, "Starting db interface...")
+		eUtils.LogInfo(tfmFlumeContext.DriverConfig.CoreConfig, "Attempting harbinger database startup...")
 		interfaceErr := harbingeropts.BuildOptions.BuildInterface(flowMachineInitContext, tfmFlumeContext.DriverConfig, goMod, tfmContext, vaultDatabaseConfig, &TrcDBServerEventListener{TfmContext: tfmContext})
 		if interfaceErr != nil {
-			eUtils.LogErrorMessage(tfmFlumeContext.DriverConfig.CoreConfig, "Failed to start up database interface:"+interfaceErr.Error(), false)
+			eUtils.LogErrorMessage(tfmFlumeContext.DriverConfig.CoreConfig, "Harbinger database startup failed:"+interfaceErr.Error(), false)
 			return interfaceErr
 		}
 	} else {
+		eUtils.LogInfo(tfmFlumeContext.DriverConfig.CoreConfig, "Harbinger database startup skipped: required database configuration is incomplete")
 		go func(tfC *trcflowcore.TrcFlowMachineContext) {
 			for permUpdate := range tfC.PermissionChan {
 				tableName := permUpdate.TableName
