@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/trimble-oss/tierceron-core/v2/buildopts/memprotectopts"
 	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig/cache"
 	"github.com/trimble-oss/tierceron/atrium/vestibulum/pluginutil"
 	"github.com/trimble-oss/tierceron/atrium/vestibulum/pluginutil/certify"
@@ -47,9 +48,20 @@ func PluginDeployEnvFlow(flowMachineInitContext *flowcore.FlowMachineInitContext
 	tempTokenPtr := pluginConfig["tokenptr"]
 	pluginConfig["vaddress"] = pluginConfig["caddress"]
 	pluginConfig["tokenptr"] = pluginConfig["ctokenptr"]
+	defer func() {
+		pluginConfig["vaddress"] = tempAddr
+		pluginConfig["tokenptr"] = tempTokenPtr
+	}()
+	tokenCache, err := cache.NewTokenCache("config_token_pluginany", eUtils.RefMap(pluginConfig, "tokenptr"), eUtils.RefMap(pluginConfig, "vaddress"))
+	if err != nil {
+		return err
+	}
 	driverConfig, goMod, vault, err = eUtils.InitVaultModForPlugin(pluginConfig,
-		cache.NewTokenCache("config_token_pluginany", eUtils.RefMap(pluginConfig, "tokenptr"), eUtils.RefMap(pluginConfig, "vaddress")),
+		tokenCache,
 		"config_token_pluginany", logger)
+	if err != nil {
+		return err
+	}
 	if vault != nil {
 		defer vault.Close()
 	}
@@ -75,7 +87,25 @@ func PluginDeployEnvFlow(flowMachineInitContext *flowcore.FlowMachineInitContext
 	return err
 }
 
-func PluginDeployFlow(flowMachineInitContext *flowcore.FlowMachineInitContext, driverConfig *config.DriverConfig, pluginConfig map[string]any, logger *log.Logger) (any, error) {
+func rejectPluginService(pluginName string, pluginConfig, vaultPluginSignature map[string]any) error {
+	if vaultPluginSignature["trctype"] != "trcshpluginservice" {
+		return nil
+	}
+
+	err := fmt.Errorf("curator does not deploy trcshpluginservice %s", pluginName)
+	pluginConfig["trcdeployerror"] = err
+	factory.PushPluginSha(nil, pluginConfig, nil)
+	return err
+}
+
+func PluginDeployFlow(flowMachineInitContext *flowcore.FlowMachineInitContext, driverConfig *config.DriverConfig, pluginConfig map[string]any, logger *log.Logger) (result any, resultErr error) {
+	endOperation := memprotectopts.BeginProtectedOperation()
+	defer func() {
+		if err := endOperation(); err != nil {
+			resultErr = errors.Join(resultErr, err)
+		}
+	}()
+
 	logger.Println("PluginDeployFlow begun.")
 	var err error
 	var pluginName string
@@ -107,8 +137,16 @@ func PluginDeployFlow(flowMachineInitContext *flowcore.FlowMachineInitContext, d
 	tokenPtr := eUtils.RefMap(pluginConfig, "tokenptr")
 	pluginConfig["vaddress"] = pluginConfig["caddress"]
 	pluginConfig["tokenptr"] = pluginConfig["ctokenptr"]
+	defer func() {
+		pluginConfig["vaddress"] = addr
+		pluginConfig["tokenptr"] = tokenPtr
+	}()
+	tokenCache, err := cache.NewTokenCache("config_token_pluginany", eUtils.RefMap(pluginConfig, "tokenptr"), eUtils.RefMap(pluginConfig, "vaddress"))
+	if err != nil {
+		return nil, err
+	}
 	carrierDriverConfig, cGoMod, _, err := eUtils.InitVaultModForPlugin(pluginConfig,
-		cache.NewTokenCache("config_token_pluginany", eUtils.RefMap(pluginConfig, "tokenptr"), eUtils.RefMap(pluginConfig, "vaddress")),
+		tokenCache,
 		"config_token_pluginany", logger)
 	if err != nil {
 		eUtils.LogErrorMessage(carrierDriverConfig.CoreConfig, "Could not access vault.  Failure to start.", false)
@@ -126,6 +164,11 @@ func PluginDeployFlow(flowMachineInitContext *flowcore.FlowMachineInitContext, d
 	if ptcErr != nil {
 		eUtils.LogErrorMessage(carrierDriverConfig.CoreConfig, fmt.Sprintf("PluginDeployFlow failure: env: %s plugin load failure: %s", carrierDriverConfig.CoreConfig.Env, ptcErr.Error()), false)
 		return nil, ptcErr
+	}
+
+	if err := rejectPluginService(pluginName, pluginConfig, vaultPluginSignature); err != nil {
+		logger.Printf("PluginDeployFlow: %s\n", err)
+		return nil, err
 	}
 
 	// grabbing configs

@@ -177,8 +177,14 @@ func CommonMain(envPtr *string,
 		}
 		flagset.Parse(nil)
 	}
+	if eUtils.HasInvalidAddrFlag(flagset) {
+		return
+	}
 	if eUtils.RefLength(addrPtr) > 0 {
-		driverConfig.CoreConfig.TokenCache.SetVaultAddress(addrPtr)
+		if err := driverConfig.CoreConfig.TokenCache.SetVaultAddress(addrPtr); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return
+		}
 	}
 
 	// Security check: Block dangerous operations in shell mode (IsKernelZ)
@@ -226,7 +232,12 @@ func CommonMain(envPtr *string,
 				return
 			}
 
-			driverConfigBase.CoreConfig.TokenCache.AddToken(*tokenNamePtr, tokenPtr)
+			if eUtils.RefLength(tokenPtr) > 0 {
+				if err := driverConfigBase.CoreConfig.TokenCache.AddToken(*tokenNamePtr, tokenPtr); err != nil {
+					fmt.Fprintln(os.Stderr, err)
+					return
+				}
+			}
 
 			eUtils.CheckError(driverConfigBase.CoreConfig, err, true)
 		} else if eUtils.RefLength(tokenPtr) == 0 && eUtils.RefLength(tokenNamePtr) > 0 {
@@ -437,7 +448,10 @@ func CommonMain(envPtr *string,
 	}
 
 	if *devPtr || !*newPtr { // Dev server, initialization taken care of, get root token
-		v.SetToken(driverConfigBase.CoreConfig.TokenCache.GetToken(*tokenNamePtr))
+		if err := v.SetToken(driverConfigBase.CoreConfig.TokenCache.GetToken(*tokenNamePtr)); err != nil {
+			eUtils.LogErrorObject(driverConfigBase.CoreConfig, err, false)
+			return
+		}
 	} else { // Unseal and grab keys/root token
 		totalKeyShard, err := strconv.ParseUint(*keyShardPtr, 10, 32)
 		if err != nil || totalKeyShard > math.MaxInt {
@@ -450,8 +464,14 @@ func CommonMain(envPtr *string,
 			return
 		}
 		keyToken, err := v.InitVault(int(totalKeyShard), int(keyThreshold))
-		eUtils.LogErrorObject(driverConfigBase.CoreConfig, err, true)
-		v.SetToken(keyToken.TokenPtr)
+		if err != nil {
+			eUtils.LogErrorObject(driverConfigBase.CoreConfig, err, false)
+			return
+		}
+		if err := v.SetToken(keyToken.TokenPtr); err != nil {
+			eUtils.LogErrorObject(driverConfigBase.CoreConfig, err, false)
+			return
+		}
 		v.SetShards(keyToken.Keys)
 		// check error returned by unseal
 		_, _, _, err = v.Unseal()
@@ -1108,7 +1128,8 @@ func CommonMain(envPtr *string,
 		// Seed the vault with given seed directory
 		mod, _ := helperkv.NewModifierFromCoreConfig(
 			driverConfigBase.CoreConfig,
-			*tokenNamePtr, *envPtr, true) // Connect to vault
+			*tokenNamePtr, *envPtr, true,
+		) // Connect to vault
 		if mod != nil {
 			defer mod.Release()
 		}
@@ -1221,7 +1242,10 @@ func CommonMain(envPtr *string,
 			dConfig.SubSectionName = *eUtils.ServiceNameFilterPtr
 		}
 
-		il.SeedVault(dConfig)
+		if err := il.SeedVault(dConfig); err != nil {
+			eUtils.LogErrorObject(driverConfigBase.CoreConfig, err, true)
+			return
+		}
 	}
 
 	driverConfigBase.CoreConfig.Log.SetPrefix("[INIT]")

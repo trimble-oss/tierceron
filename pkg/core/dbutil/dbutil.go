@@ -3,6 +3,7 @@ package dbutil
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"database/sql"
 	"errors"
 	"net"
@@ -38,7 +39,7 @@ func OpenDirectConnection(driverConfig *config.DriverConfig,
 	var tlsConfig *tls.Config
 
 	if goMod != nil && (kernelopts.BuildOptions.IsKernel() || !prod.IsProd()) {
-		var clientCertBytes []byte
+		var clientCertBytes *[]byte
 		var clientCertPath string
 		switch driver {
 		case "mysql", "mariadb":
@@ -55,20 +56,36 @@ func OpenDirectConnection(driverConfig *config.DriverConfig,
 		}
 		goMod.Reset()
 
-		// Clone driverConfig so that LoadCertComponent's WantCerts mutation
-		// is isolated to this call and does not race with other goroutines
-		// sharing the original driverConfig.CoreConfig.
 		coreCopy := *driverConfig.CoreConfig
 		driverConfigCopy := *driverConfig
 		driverConfigCopy.CoreConfig = &coreCopy
-		clientCertBytes, err = certutil.LoadCertComponent(&driverConfigCopy,
-			goMod,
-			clientCertPath)
-		if err != nil {
+		clientCertBytes, err = certutil.AddToCache(clientCertPath,
+			&driverConfigCopy,
+			goMod)
+		if err != nil || clientCertBytes == nil {
+			if err == nil {
+				err = errors.New("clientCertBytes is nil")
+			}
 			return nil, err
 		}
 		driverConfig.CoreConfig.CertCache = driverConfigCopy.CoreConfig.CertCache
-		tlsConfig, err = trctls.GetTlsConfigFromCertBytes(clientCertBytes)
+		rootCertPool := x509.NewCertPool()
+		if len(*clientCertBytes) == 0 {
+			return nil, errors.New("client certificate bytes are empty")
+		}
+		if ok := rootCertPool.AppendCertsFromPEM(*clientCertBytes); !ok {
+			return nil, errors.New("couldn't append certs to root")
+		}
+
+		tlsConfig = &tls.Config{
+			RootCAs:                     rootCertPool,
+			MinVersion:                  tls.VersionTLS12,
+			DynamicRecordSizingDisabled: true,
+			CipherSuites: []uint16{
+				tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+				tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+			},
+		}
 	} else {
 		cacheKey := certName
 		if cacheKey == "" {
@@ -87,7 +104,23 @@ func OpenDirectConnection(driverConfig *config.DriverConfig,
 			}
 		}
 		if err == nil {
-			tlsConfig, err = trctls.GetTlsConfigFromCertBytes(certBytes)
+			rootCertPool := x509.NewCertPool()
+			if len(certBytes) == 0 {
+				return nil, errors.New("client certificate bytes are empty")
+			}
+			if ok := rootCertPool.AppendCertsFromPEM(certBytes); !ok {
+				return nil, errors.New("couldn't append certs to root")
+			}
+
+			tlsConfig = &tls.Config{
+				RootCAs:                     rootCertPool,
+				MinVersion:                  tls.VersionTLS12,
+				DynamicRecordSizingDisabled: true,
+				CipherSuites: []uint16{
+					tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+					tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+				},
+			}
 		}
 	}
 	if err != nil {
@@ -138,9 +171,9 @@ func OpenDirectConnection(driverConfig *config.DriverConfig,
 			port = "1433"
 		}
 		if net.ParseIP(server) == nil {
-			conn, err = dburl.Open(driver + "://" + username + ":" + password + "@" + server + ":" + port + "/" + dbname + "?tls=tiercerontls")
+			conn, err = dburl.Open(driver + "://" + username + ":" + password + "@" + server + ":" + port + "/" + dbname + "?tls=tiercerontls&encrypt=true")
 		} else {
-			conn, err = dburl.Open(driver + "://" + username + ":" + password + "@" + server + ":" + port + "/" + dbname + "?tls=skip-verify")
+			conn, err = dburl.Open(driver + "://" + username + ":" + password + "@" + server + ":" + port + "/" + dbname + "?tls=skip-verify&encrypt=true")
 		}
 	}
 

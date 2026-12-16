@@ -101,7 +101,7 @@ func getReport(diagReq *ttsdk.DiagnosticRequest) (*ttsdk.DiagnosticResponse, err
 		return nil, err
 	}
 	certPool.AppendCertsFromPEM(cert)
-	tlsConfig := &tls.Config{RootCAs: certPool}
+	tlsConfig := &tls.Config{RootCAs: certPool, MinVersion: tls.VersionTLS12}
 
 	tlsOpt := grpc.WithTransportCredentials(credentials.NewTLS(tlsConfig))
 	opts = append(opts, tlsOpt)
@@ -126,9 +126,10 @@ func getReport(diagReq *ttsdk.DiagnosticRequest) (*ttsdk.DiagnosticResponse, err
 }
 
 func grpcHandler(w http.ResponseWriter, r *http.Request) {
-	token := r.Header.Get("Authorization")
+	expectedToken := strings.TrimSpace(echocore.GetTTBToken())
+	token := strings.TrimSpace(r.Header.Get("Authorization"))
 
-	if token != echocore.GetTTBToken() {
+	if expectedToken == "" || token == "" || token != expectedToken {
 		http.NotFound(w, r)
 		return
 	}
@@ -257,7 +258,7 @@ func messageHandler(w http.ResponseWriter, r *http.Request) {
 	if util.ValidateRequest(receivedChat.Message.Text) {
 		// interactive response with query parameters
 		w.WriteHeader(http.StatusAccepted)
-		fmt.Fprintf(w, `{"text": "%s, Running diagnostics..."}`,
+		fmt.Fprintf(w, `{"text": "%s, interacting with the hive..."}`,
 			strings.Fields(receivedChat.User.DisplayName)[0])
 
 		// parse incoming message and generate request
@@ -380,6 +381,7 @@ func InitHttpServer(configContext *tccore.ConfigContext, send_err func(error)) {
 			} else {
 				tlsConfig := &tls.Config{
 					Certificates: []tls.Certificate{cert},
+					MinVersion:   tls.VersionTLS12,
 				}
 				log.Printf("main: listening on port %d", echoPort)
 				tlsListener, err = tls.Listen("tcp", fmt.Sprintf(":%d", echoPort), tlsConfig)

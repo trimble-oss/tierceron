@@ -1,8 +1,8 @@
 package hive
 
 import (
+	"context"
 	"crypto/sha256"
-	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -23,16 +23,17 @@ import (
 	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig"
 	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig/cache"
 	"github.com/trimble-oss/tierceron-core/v2/flow"
+	"github.com/trimble-oss/tierceron-core/v2/identity"
 	"github.com/trimble-oss/tierceron/atrium/buildopts/flowopts"
 
 	"github.com/trimble-oss/tierceron-core/v2/buildopts/kernelopts"
 	"github.com/trimble-oss/tierceron-core/v2/core/pluginsync"
 	prod "github.com/trimble-oss/tierceron-core/v2/prod"
 	flowcore "github.com/trimble-oss/tierceron/atrium/trcflow/core"
+	"github.com/trimble-oss/tierceron/atrium/vestibulum/hive/plugins/routinglog"
 	trcflow "github.com/trimble-oss/tierceron/atrium/vestibulum/trcflow/flumen"
 	"github.com/trimble-oss/tierceron/buildopts/coreopts"
 	"github.com/trimble-oss/tierceron/buildopts/pluginopts"
-	"github.com/trimble-oss/tierceron/pkg/capauth"
 	"github.com/trimble-oss/tierceron/pkg/cli/trcconfigbase"
 	"github.com/trimble-oss/tierceron/pkg/cli/trcsubbase"
 	trcvutils "github.com/trimble-oss/tierceron/pkg/core/util"
@@ -46,18 +47,18 @@ import (
 )
 
 // var PluginMods map[string]*plugin.Plugin = map[string]*plugin.Plugin{}
-var dfstat *tccore.TTDINode
 
-var m sync.Mutex
-
-var globalPluginStatusChan chan string
-var msgFailureBroadcastCounter atomic.Int32
+var (
+	globalPluginStatusChan     chan string
+	msgFailureBroadcastCounter atomic.Int32
+	kernelSecrets              sync.Map
+)
 
 type PluginHandler struct {
 	Name             string // service
 	State            int    // 0 - initialized, 1 - running, 2 - failed
-	Id               string
-	KernelId         int
+	Id               int    // pod number
+	KernelId         string // statefulset-podnumber
 	Signature        string // sha256 of plugin
 	ConfigContext    *tccore.ConfigContext
 	Services         *map[string]*PluginHandler
@@ -85,7 +86,7 @@ type KernelCtx struct {
 	PluginRestartChan *chan tccore.KernelCmd
 }
 
-func InitKernel(id string) *PluginHandler {
+func InitKernel(kernelId string) *PluginHandler {
 	pluginMap := make(map[string]*PluginHandler)
 	deployRestart := make(chan string)
 	pluginRestart := make(chan tccore.KernelCmd)
@@ -93,8 +94,8 @@ func InitKernel(id string) *PluginHandler {
 
 	return &PluginHandler{
 		Name:     "Kernel",
-		Id:       id,
-		KernelId: -1,
+		Id:       kernelOrdinal(kernelId),
+		KernelId: kernelId,
 		State:    0,
 		Services: &pluginMap,
 		ConfigContext: &tccore.ConfigContext{
@@ -107,21 +108,23 @@ func InitKernel(id string) *PluginHandler {
 	}
 }
 
+func kernelOrdinal(kernelID string) int {
+	separator := strings.LastIndex(kernelID, "-")
+	if separator < 0 {
+		return -1
+	}
+	ordinal, err := strconv.Atoi(kernelID[separator+1:])
+	if err != nil {
+		return -1
+	}
+	return ordinal
+}
+
 func (pluginHandler *PluginHandler) GetKernelID() int {
 	if pluginHandler == nil {
 		return 0
 	}
-	if pluginHandler.KernelId == -1 && len(pluginHandler.Id) > 0 {
-		idParts := strings.Split(pluginHandler.Id, "-")
-		if len(idParts) > 1 {
-			var kernParseErr error
-			pluginHandler.KernelId, kernParseErr = strconv.Atoi(idParts[1])
-			if kernParseErr != nil {
-				pluginHandler.KernelId = 0
-			}
-		}
-	}
-	return pluginHandler.KernelId
+	return pluginHandler.Id
 }
 
 var pendingPluginHandlers = make(chan *PluginHandler, 50) // Buffered to avoid blocking
@@ -175,14 +178,8 @@ func (pluginHandler *PluginHandler) DynamicReloader(driverConfig *config.DriverC
 
 	var mod *kv.Modifier
 	pHID := 0
-	pHIDs := strings.Split(pluginHandler.Id, "-")
-	if len(pHIDs) > 0 {
-		id, err := strconv.Atoi(pHIDs[len(pHIDs)-1])
-		if err != nil {
-			driverConfig.CoreConfig.Log.Println("Setting default handler id for dynamic reloading.")
-		} else {
-			pHID = id
-		}
+	if pluginHandler.Id >= 0 {
+		pHID = pluginHandler.Id
 	}
 	for {
 		if mod == nil {
@@ -207,6 +204,7 @@ func (pluginHandler *PluginHandler) DynamicReloader(driverConfig *config.DriverC
 				certPath = strings.TrimSuffix(certPath, ".crt.mf.tmpl")
 				certPath = strings.TrimSuffix(certPath, ".key.mf.tmpl")
 				certPath = strings.TrimSuffix(certPath, ".pem.mf.tmpl")
+				certPath = strings.TrimSuffix(certPath, ".asc.mf.tmpl")
 				metadata, err := mod.ReadMetadata(fmt.Sprintf("values/%s", certPath), driverConfig.CoreConfig.Log)
 				if err != nil {
 					mod.Release()
@@ -229,7 +227,7 @@ func (pluginHandler *PluginHandler) DynamicReloader(driverConfig *config.DriverC
 						valid := false
 
 						if strings.HasSuffix(k, ".crt.mf.tmpl") {
-							valid, _, err = capauth.IsCertValidBySupportedDomains(configuredCert, validator.VerifyCertificate)
+							valid, _, err = certutil.IsCertValidBySupportedDomains(configuredCert, validator.VerifyCertificate)
 							if err != nil {
 								eUtils.LogErrorObject(driverConfig.CoreConfig, err, false)
 							}
@@ -245,7 +243,7 @@ func (pluginHandler *PluginHandler) DynamicReloader(driverConfig *config.DriverC
 								driverConfig.CoreConfig.Log.Println("Empty cert bytes loaded for cert reload check")
 							}
 							if certSha256 != v.Sha256 {
-								if pluginHandler.Services == nil {
+								if pluginHandler.Services == nil || len(*pluginHandler.Services) == 0 {
 									driverConfig.CoreConfig.Log.Println("Services map is nil, cannot iterate for cert reload")
 									v.CreatedTime = t
 									driverConfig.CoreConfig.CertCache.Set(k, v)
@@ -381,9 +379,12 @@ func (pluginHandler *PluginHandler) DynamicReloader(driverConfig *config.DriverC
 									cmd := <-*pluginHandler.KernelCtx.PluginRestartChan
 									if cmd.Command == tccore.PLUGIN_EVENT_STOP {
 										(*pluginHandler.Services)[service] = &PluginHandler{
-											Name: service,
+											Name:     service,
+											Id:       pluginHandler.Id,
+											KernelId: pluginHandler.KernelId,
 											ConfigContext: &tccore.ConfigContext{
-												Log: driverConfig.CoreConfig.Log,
+												Log:      driverConfig.CoreConfig.Log,
+												KernelID: pluginHandler.KernelId,
 											},
 											KernelCtx: &KernelCtx{
 												PluginRestartChan: pluginHandler.KernelCtx.PluginRestartChan,
@@ -435,79 +436,6 @@ func (pluginHandler *PluginHandler) DynamicReloader(driverConfig *config.DriverC
 	}
 }
 
-func addToCache(path string, driverConfig *config.DriverConfig, mod *kv.Modifier) (*[]byte, error) {
-	// Trim path
-	m.Lock()
-	defer m.Unlock()
-	if driverConfig.CoreConfig.CertCache == nil {
-		driverConfig.CoreConfig.CertCache = cache.NewCertCache()
-	}
-	if v, ok := driverConfig.CoreConfig.CertCache.Get(path); ok {
-		driverConfig.CoreConfig.WantCerts = false
-		return v.CertBytes, nil
-	}
-	certPath := strings.TrimPrefix(path, "Common/")
-	certPath = strings.TrimSuffix(certPath, ".crt.mf.tmpl")
-	certPath = strings.TrimSuffix(certPath, ".key.mf.tmpl")
-	certPath = strings.TrimSuffix(certPath, ".pem.mf.tmpl")
-	certPath = strings.TrimSuffix(certPath, ".asc.mf.tmpl")
-	metadata, err := mod.ReadMetadata(fmt.Sprintf("values/%s", certPath), driverConfig.CoreConfig.Log)
-	if err != nil {
-		eUtils.LogErrorObject(driverConfig.CoreConfig, err, false)
-		return nil, err
-	}
-	if t, ok := metadata["created_time"]; ok {
-		configuredCert, err := certutil.LoadCertComponent(driverConfig,
-			mod,
-			path)
-		if err != nil {
-			eUtils.LogErrorObject(driverConfig.CoreConfig, err, false)
-			return nil, err
-		}
-		valid := false
-		var cert *x509.Certificate
-		var certNotAfter *time.Time
-		if strings.HasSuffix(path, ".crt.mf.tmpl") {
-			valid, cert, err = capauth.IsCertValidBySupportedDomains(configuredCert, validator.VerifyCertificate)
-			if err != nil || cert == nil {
-				eUtils.LogErrorObject(driverConfig.CoreConfig, err, false)
-				return nil, err
-			}
-			certNotAfter = &cert.NotAfter
-		} else {
-			valid = true
-			certNotAfter = &time.Time{}
-		}
-
-		if valid {
-			var zeroTime time.Time
-			certSha256 := ""
-			if len(configuredCert) > 0 {
-				certHash := sha256.Sum256(configuredCert)
-				certSha256 = hex.EncodeToString(certHash[:])
-			} else {
-				driverConfig.CoreConfig.Log.Println("Empty cert bytes loaded for adding to cert cache")
-			}
-			driverConfig.CoreConfig.CertCache.Set(path, &cache.CertValue{
-				CreatedTime: t,
-				CertBytes:   &configuredCert,
-				NotAfter:    certNotAfter,
-				LastUpdate:  &zeroTime,
-				Sha256:      certSha256,
-			})
-
-			driverConfig.CoreConfig.WantCerts = false
-
-			return &configuredCert, nil
-		} else {
-			driverConfig.CoreConfig.Log.Println("Invalid cert")
-			return nil, errors.New("invalid cert")
-		}
-	}
-	driverConfig.CoreConfig.Log.Println("Unable to access created time for cert.")
-	return nil, errors.New("no created time for cert")
-}
-
 func (pluginHandler *PluginHandler) AddKernelPlugin(service string, driverConfig *config.DriverConfig, deploymentConfig *map[string]any) {
 	if pluginHandler == nil || pluginHandler.Name != "Kernel" {
 		driverConfig.CoreConfig.Log.Println("Unsupported handler attempting to add kernel service.")
@@ -522,8 +450,11 @@ func (pluginHandler *PluginHandler) AddKernelPlugin(service string, driverConfig
 		(*pluginHandler.Services)[service] = &PluginHandler{
 			Name:             service,
 			DeploymentConfig: deployConfig,
+			Id:               pluginHandler.Id,
+			KernelId:         pluginHandler.KernelId,
 			ConfigContext: &tccore.ConfigContext{
 				Log:              driverConfig.CoreConfig.Log,
+				KernelID:         pluginHandler.KernelId,
 				ChatReceiverChan: pluginHandler.ConfigContext.ChatReceiverChan,
 			},
 			KernelCtx: &KernelCtx{
@@ -609,6 +540,21 @@ func (pluginHandler *PluginHandler) Init(properties *map[string]any) {
 	}
 }
 
+func talkctlOIDCIDTokenValidator(driverConfig *config.DriverConfig) func(context.Context, string) error {
+	return func(ctx context.Context, token string) error {
+		address := driverConfig.CoreConfig.TokenCache.VaultAddressPtr
+		if address == nil || *address == "" {
+			return fmt.Errorf("%w: Vault address missing", identity.ErrUserAuthUnavailable)
+		}
+		vault, err := system.NewVault(false, address, driverConfig.CoreConfig.Env, false, false, false, driverConfig.CoreConfig.Log)
+		if err != nil {
+			return fmt.Errorf("%w: Vault connection failed", identity.ErrUserAuthUnavailable)
+		}
+		defer vault.Close()
+		return vault.ValidateOIDCIDToken(ctx, token)
+	}
+}
+
 func (pluginHandler *PluginHandler) RunPlugin(
 	driverConfig *config.DriverConfig,
 	service string,
@@ -654,10 +600,19 @@ func (pluginHandler *PluginHandler) RunPlugin(
 	(*serviceConfig)["env"] = driverConfig.CoreConfig.Env
 	(*serviceConfig)["isKubernetes"] = IsRunningInKubernetes()
 	(*serviceConfig)["isKernelZ"] = kernelopts.BuildOptions.IsKernelZ()
+	if service == "trcshtalk" && kernelopts.BuildOptions.IsKernelZ() {
+		provider := eUtils.TalkctlOIDCIDTokenProvider(driverConfig)
+		(*serviceConfig)[identity.OIDCIDTokenProviderProperty] = provider
+	}
+	if service == "vico" {
+		validator := talkctlOIDCIDTokenValidator(driverConfig)
+		(*serviceConfig)[identity.OIDCIDTokenValidatorProperty] = validator
+	}
+	(*serviceConfig)["kernelID"] = pluginHandler.KernelId
 
-	// Security: KernelZ only allows trcshcmd, trcsh, and rosea plugins
+	// KernelZ permits shell tools and the TrcshTalk command transport.
 	if kernelopts.BuildOptions.IsKernelZ() {
-		if service != "trcshcmd" && service != "trcsh" && service != "rosea" {
+		if service != "trcshcmd" && service != "trcsh" && service != "rosea" && service != "trcshtalk" && service != "talkctl" {
 			driverConfig.CoreConfig.Log.Printf("Security: Plugin %s not allowed in KernelZ.", service)
 			return
 		}
@@ -672,6 +627,13 @@ func (pluginHandler *PluginHandler) RunPlugin(
 		return
 	}
 	(*serviceConfig)["certify"] = pluginHandler.DeploymentConfig
+	if service == "trcshtalk" {
+		if configMap, ok := (*serviceConfig)["config"].(*map[string]any); ok {
+			if deployments, ok := pluginHandler.DeploymentConfig["deployments"].(string); ok && deployments != "" {
+				(*configMap)["deployments"] = deployments
+			}
+		}
+	}
 
 	// Determine kernel plugin type before starting receiver to avoid race
 	var isKernelPlugin bool
@@ -690,10 +652,13 @@ func (pluginHandler *PluginHandler) RunPlugin(
 	}
 
 	driverConfig.CoreConfig.Log.Printf("Sending start message to plugin service %s\n", service)
-	safeChannelSend(pluginHandler.ConfigContext.CmdSenderChan, tccore.KernelCmd{
+	if !safeChannelSend(pluginHandler.ConfigContext.CmdSenderChan, tccore.KernelCmd{
 		PluginName: pluginHandler.Name,
 		Command:    tccore.PLUGIN_EVENT_START,
-	}, fmt.Sprintf("start message to %s", service), driverConfig.CoreConfig.Log)
+	}, fmt.Sprintf("start message to %s", service), driverConfig.CoreConfig.Log) {
+		driverConfig.CoreConfig.Log.Printf("Failed to send start message to plugin service %s\n", service)
+		return
+	}
 	driverConfig.CoreConfig.Log.Printf("Successfully sent start message to plugin service %s\n", service)
 }
 
@@ -764,17 +729,22 @@ func (pluginHandler *PluginHandler) PluginserviceStart(driverConfig *config.Driv
 			driverConfig.CoreConfig.Log.Printf("Missing flow machine context %s\n", service)
 			return
 		}
-		if flowMachineInitContext != nil {
-			if fmCtx, ok := flowMachineInitContext.(*flow.FlowMachineInitContext); ok {
-				pluginConfig = fmCtx.GetFlowMachineTemplates()
-			} else {
-				driverConfig.CoreConfig.Log.Printf("Flow machine context has wrong type for %s\n", service)
-				return
-			}
-		} else {
+		// A typed nil *flow.FlowMachineInitContext stored in the interface is
+		// non-nil as an interface value, so check the concrete pointer too.
+		fmCtx, fmCtxOk := flowMachineInitContext.(*flow.FlowMachineInitContext)
+		if flowMachineInitContext != nil && !fmCtxOk {
+			driverConfig.CoreConfig.Log.Printf("Flow machine context has wrong type for %s\n", service)
+			return
+		}
+		if fmCtx == nil {
 			driverConfig.CoreConfig.Log.Printf("Missing flow machine context %s\n", service)
 			return
 		}
+		if fmCtx.GetFlowMachineTemplates == nil {
+			driverConfig.CoreConfig.Log.Printf("Missing flow machine templates for %s\n", service)
+			return
+		}
+		pluginConfig = fmCtx.GetFlowMachineTemplates()
 	} else {
 		pluginConfig = make(map[string]any)
 	}
@@ -785,6 +755,14 @@ func (pluginHandler *PluginHandler) PluginserviceStart(driverConfig *config.Driv
 	currentTokenNamePtr := driverConfig.CoreConfig.GetCurrentToken("config_token_%s")
 	driverConfig.CoreConfig.CurrentTokenNamePtr = currentTokenNamePtr
 	pluginConfig["env"] = driverConfig.CoreConfig.EnvBasis
+	if pluginHandler.DeploymentConfig != nil {
+		if rawTrcdbMode, ok := pluginHandler.DeploymentConfig["raw_trcdb_mode"]; ok {
+			pluginConfig["raw_trcdb_mode"] = rawTrcdbMode
+		}
+		if trcdbMode, ok := pluginHandler.DeploymentConfig["trcdb_mode"]; ok {
+			pluginConfig["trcdb_mode"] = trcdbMode
+		}
+	}
 
 	if !plugincoreopts.BuildOptions.IsPluginHardwired() {
 		if pluginHandler.PluginMod != nil {
@@ -862,7 +840,7 @@ func (pluginHandler *PluginHandler) PluginserviceStart(driverConfig *config.Driv
 						driverConfig.CoreConfig.WantCerts = false
 						serviceConfig[path] = *v.CertBytes
 					} else {
-						configuredCert, err := addToCache(path, driverConfig, mod)
+						configuredCert, err := certutil.AddToCache(path, driverConfig, mod)
 						if err != nil {
 							driverConfig.CoreConfig.Log.Printf("Unable to load cert: %v for plugin: %s\n", err, service)
 							if pluginHandler.ConfigContext.ChatReceiverChan != nil {
@@ -890,7 +868,7 @@ func (pluginHandler *PluginHandler) PluginserviceStart(driverConfig *config.Driv
 					}
 				} else {
 					if pluginToolConfig["trctype"] == "trcshkubeservice" || pluginToolConfig["trctype"] == "trcflowpluginservice" {
-						driverConfig.CoreConfig.Log.Printf("Preparing to load HARBINGER_INTERFACE_CONFIG\n")
+						driverConfig.CoreConfig.Log.Printf("Preparing templates, certificates, and configuration for plugin %s\n", pluginHandler.Name)
 
 						envArg := fmt.Sprintf("-env=%s", driverConfig.CoreConfig.EnvBasis)
 						restrictedMappingSub := append([]string{"", envArg}, paths[0])
@@ -1053,6 +1031,15 @@ func (pluginHandler *PluginHandler) PluginserviceStart(driverConfig *config.Driv
 			serviceConfig["env"] = driverConfig.CoreConfig.Env
 			serviceConfig["isKubernetes"] = IsRunningInKubernetes()
 			serviceConfig["isKernelZ"] = kernelopts.BuildOptions.IsKernelZ()
+			if service == "trcshtalk" && kernelopts.BuildOptions.IsKernelZ() {
+				provider := eUtils.TalkctlOIDCIDTokenProvider(driverConfig)
+				serviceConfig[identity.OIDCIDTokenProviderProperty] = provider
+			}
+			if service == "vico" {
+				validator := talkctlOIDCIDTokenValidator(driverConfig)
+				serviceConfig[identity.OIDCIDTokenValidatorProperty] = validator
+			}
+			serviceConfig["kernelID"] = pluginHandler.KernelId
 			go pluginHandler.handleErrors(driverConfig)
 			*driverConfig.CoreConfig.CurrentTokenNamePtr = "config_token_pluginany"
 
@@ -1061,11 +1048,47 @@ func (pluginHandler *PluginHandler) PluginserviceStart(driverConfig *config.Driv
 				fmt.Fprintf(os.Stderr, "Kernel Missing plugin certification: %s.\n", pluginHandler.Name)
 				return
 			}
-			(serviceConfig)["certify"] = pluginHandler.DeploymentConfig
+			serviceConfig["certify"] = pluginHandler.DeploymentConfig
+			if rawTrcdbMode, ok := pluginHandler.DeploymentConfig["raw_trcdb_mode"]; ok {
+				serviceConfig["raw_trcdb_mode"] = rawTrcdbMode
+				for _, configValue := range serviceConfig {
+					if configMap, ok := configValue.(*map[string]any); ok {
+						(*configMap)["raw_trcdb_mode"] = rawTrcdbMode
+					}
+				}
+			}
+			if trcdbMode, ok := pluginHandler.DeploymentConfig["trcdb_mode"]; ok {
+				serviceConfig["trcdb_mode"] = trcdbMode
+				for _, configValue := range serviceConfig {
+					if configMap, ok := configValue.(*map[string]any); ok {
+						(*configMap)["trcdb_mode"] = trcdbMode
+					}
+				}
+			}
+			for _, configValue := range serviceConfig {
+				if configMap, ok := configValue.(*map[string]any); ok {
+					if _, exists := (*configMap)["PLUGINCOMMONSECRETS"]; exists {
+						driverConfig.CoreConfig.Log.Printf("Reserved config key collision for plugin %s: %s", service, "PLUGINCOMMONSECRETS")
+						return
+					}
+					(*configMap)["PLUGINCOMMONSECRETS"] = &kernelSecrets
+				}
+			}
+			if service == "trcshtalk" {
+				if configMap, ok := serviceConfig["config"].(*map[string]any); ok {
+					if trcshtalkMode, ok := pluginToolConfig["trcshtalk_mode"].(string); ok && trcshtalkMode != "" {
+						(*configMap)["trcshtalk_mode"] = trcshtalkMode
+					} else if driverConfig.DeploymentConfig != nil {
+						if trcshtalkMode, ok := (*driverConfig.DeploymentConfig)["trcshtalk_mode"].(string); ok && trcshtalkMode != "" {
+							(*configMap)["trcshtalk_mode"] = trcshtalkMode
+						}
+					}
+				}
+			}
 
 			// Add driverConfig for kernel plugins only
 			if trctype, ok := pluginHandler.DeploymentConfig["trctype"].(string); ok && trctype == "kernelplugin" {
-				(serviceConfig)["driverConfig"] = driverConfig
+				serviceConfig["driverConfig"] = driverConfig
 			}
 
 			// Once configurations are retrieved from the plugin, start the flow service if this is it's type.
@@ -1094,13 +1117,13 @@ func (pluginHandler *PluginHandler) PluginserviceStart(driverConfig *config.Driv
 					}
 				}
 
-				pluginConfig["kernelId"] = pluginHandler.GetKernelID()
+				pluginConfig["kernelOrdinal"] = pluginHandler.Id
 
 				// Grab app role and secret and addr and env from service config and call auto auth
 				// auto auth will return token
 				// Create own driver config
 				if flowConfigs, ok := serviceConfig[flow.HARBINGER_INTERFACE_CONFIG]; ok {
-					driverConfig.CoreConfig.Log.Printf("Found HARBINGER_INTERFACE_CONFIG: %v", ok)
+					driverConfig.CoreConfig.Log.Printf("Found flow bootstrap configuration for plugin %s\n", pluginHandler.Name)
 
 					configMask := 0
 					const (
@@ -1118,12 +1141,17 @@ func (pluginHandler *PluginHandler) PluginserviceStart(driverConfig *config.Driv
 								if rattanAddress, ok := flowMachineConfig["vault_addr"].(string); ok {
 									configMask |= VAULT_ADDR_MASK
 									insecure := false
-									driverConfig.CoreConfig.Log.Printf("HARBINGER_INTERFACE_CONFIG requirements met.")
+									driverConfig.CoreConfig.Log.Printf("Flow bootstrap authentication fields present for plugin %s; preparing Vault authentication, not starting harbinger\n", pluginHandler.Name)
 
+									tokenCache, err := cache.NewTokenCache("", nil, &rattanAddress)
+									if err != nil {
+										driverConfig.CoreConfig.Log.Printf("Cannot lock flow bootstrap configuration: %v", err)
+										return
+									}
 									bootDriverConfig = &config.DriverConfig{
 										CoreConfig: &coreconfig.CoreConfig{
 											ExitOnFailure: true,
-											TokenCache:    cache.NewTokenCacheEmpty(&rattanAddress),
+											TokenCache:    tokenCache,
 											CertCache:     cache.NewCertCache(),
 											Regions:       driverConfig.CoreConfig.Regions,
 											Insecure:      insecure,
@@ -1132,7 +1160,10 @@ func (pluginHandler *PluginHandler) PluginserviceStart(driverConfig *config.Driv
 											EnvBasis:      rattanEnv,
 										},
 									}
-									bootDriverConfig.CoreConfig.TokenCache.AddRoleStr("rattan", &rattanRole)
+									if err := bootDriverConfig.CoreConfig.TokenCache.AddRoleStr("rattan", &rattanRole); err != nil {
+										driverConfig.CoreConfig.Log.Printf("Cannot lock flow bootstrap role: %v", err)
+										return
+									}
 									tokenPtr := fmt.Sprintf("config_token_plugin%s", rattanEnv)
 									currentTokenNamePtr := &tokenPtr
 									currentRattanRoleEntity := "rattan"
@@ -1146,8 +1177,14 @@ func (pluginHandler *PluginHandler) PluginserviceStart(driverConfig *config.Driv
 										// This is actually a config_token_plugin<rattanEnv> token, but naming it unrestricted
 										// only in the context of bootDriverConfig
 										rattanTokenAlias := fmt.Sprintf("config_token_%s_unrestricted", rattanEnv)
-										bootDriverConfig.CoreConfig.TokenCache.AddToken(rattanTokenAlias, rattanToken)
+										if err := bootDriverConfig.CoreConfig.TokenCache.AddToken(rattanTokenAlias, rattanToken); err != nil {
+											driverConfig.CoreConfig.Log.Printf("Cannot lock flow bootstrap token: %v", err)
+											return
+										}
 										currentTokenNamePtr = &rattanTokenAlias
+									} else {
+										driverConfig.CoreConfig.Log.Printf("Flow bootstrap authentication failed: %v", autoErr)
+										return
 									}
 
 									bootDriverConfig.CoreConfig.CurrentTokenNamePtr = currentTokenNamePtr
@@ -1215,8 +1252,18 @@ func (pluginHandler *PluginHandler) PluginserviceStart(driverConfig *config.Driv
 				tfmContext.(flow.FlowMachineContext).WaitAllFlowsLoaded()
 				driverConfig.CoreConfig.Log.Printf("Plugin %s flows loaded and ready\n", pluginHandler.Name)
 				// kick off reload process from vault
-				go reloadFlows(tfmContext.(flow.FlowMachineContext), mod)
+				_, flowMod, _, err := eUtils.InitVaultMod(bootDriverConfig)
+				if err != nil {
+					driverConfig.CoreConfig.Log.Printf("Problem initializing mod: %s\n", err)
+					return
+				}
+				go reloadFlows(tfmContext.(flow.FlowMachineContext), flowMod)
 				serviceConfig[tccore.TRCDB_RESOURCE] = tfmContext
+				if len(bootDriverConfig.CoreConfig.Regions) > 0 {
+					serviceConfig["region"] = bootDriverConfig.CoreConfig.Regions[0]
+				} else {
+					bootDriverConfig.CoreConfig.Log.Printf("Warning: No regions configured for flow plugin %s", pluginHandler.Name)
+				}
 			} else {
 				// Initialize vault mod for non-flow plugins that need it (e.g., dataflow statistics)
 				_, kernelmod, kernelvault, err := eUtils.InitVaultMod(driverConfig)
@@ -1255,11 +1302,16 @@ func (pluginHandler *PluginHandler) PluginserviceStart(driverConfig *config.Driv
 			}
 
 			driverConfig.CoreConfig.Log.Printf("Sending start message to plugin service %s\n", service)
-			go safeChannelSend(pluginHandler.ConfigContext.CmdSenderChan, tccore.KernelCmd{
-				PluginName: pluginHandler.Name,
-				Command:    tccore.PLUGIN_EVENT_START,
-			}, fmt.Sprintf("start message to %s", service), driverConfig.CoreConfig.Log)
-			driverConfig.CoreConfig.Log.Printf("Successfully sent start message to plugin service %s\n", service)
+			go func() {
+				if !safeChannelSend(pluginHandler.ConfigContext.CmdSenderChan, tccore.KernelCmd{
+					PluginName: pluginHandler.Name,
+					Command:    tccore.PLUGIN_EVENT_START,
+				}, fmt.Sprintf("start message to %s", service), driverConfig.CoreConfig.Log) {
+					driverConfig.CoreConfig.Log.Printf("Failed to send start message to plugin service %s\n", service)
+					return
+				}
+				driverConfig.CoreConfig.Log.Printf("Successfully sent start message to plugin service %s\n", service)
+			}()
 		}
 	}
 }
@@ -1376,7 +1428,7 @@ func (pluginHandler *PluginHandler) handleDataflowStat(driverConfig *config.Driv
 	// 	FlowLock: &sync.Mutex{},
 	// }
 	for {
-		dfstat = <-*pluginHandler.ConfigContext.DfsChan
+		dfstat := <-*pluginHandler.ConfigContext.DfsChan
 		switch {
 		case dfstat != nil:
 			driverConfig.CoreConfig.Log.Printf("Received dataflow statistic: %s\n", dfstat.Name)
@@ -1387,12 +1439,12 @@ func (pluginHandler *PluginHandler) handleDataflowStat(driverConfig *config.Driv
 			}
 			trcDfsFlowMachineContext := &flowcore.TrcFlowMachineContext{
 				Env:          driverConfig.CoreConfig.Env,
-				KernelId:     pluginHandler.KernelId,
+				Id:           pluginHandler.Id,
 				DriverConfig: driverConfig,
 			}
 			flowcore.DeliverStatistic(trcDfsFlowMachineContext, nil, mod, dfstat, dfstat.Name, tenantIndexPath, tenantDFSIdPath, driverConfig.CoreConfig.Log, true)
 			driverConfig.CoreConfig.Log.Printf("Delivered dataflow statistic: %s\n", dfstat.Name)
-		case dfstat == nil:
+		default:
 			driverConfig.CoreConfig.Log.Println("Shutting down dataflow statistic receiver in kernel")
 			return
 		}
@@ -1462,6 +1514,13 @@ func (pluginHandler *PluginHandler) LoadPluginMod(driverConfig *config.DriverCon
 
 	var pluginM *plugin.Plugin
 	if !plugincoreopts.BuildOptions.IsPluginHardwired() {
+		if _, exists := os.LookupEnv("GOLANG_PROTOBUF_REGISTRATION_CONFLICT"); !exists {
+			if err := os.Setenv("GOLANG_PROTOBUF_REGISTRATION_CONFLICT", "warn"); err != nil {
+				driverConfig.CoreConfig.Log.Printf("Unable to set protobuf registration conflict policy: %v\n", err)
+			} else {
+				driverConfig.CoreConfig.Log.Println("Defaulted protobuf registration conflict policy to warn for plugin loading")
+			}
+		}
 		pM, err := plugin.Open(pluginPath)
 		if err != nil {
 			driverConfig.CoreConfig.Log.Printf("Unable to open plugin module for service: %s\n", pluginPath)
@@ -1493,18 +1552,12 @@ func (pluginHandler *PluginHandler) sendInitBroadcast(driverConfig *config.Drive
 		driverConfig.CoreConfig.Log.Printf("No cert information to broadcast\n")
 		return
 	}
-	pHID := 0
-	pHIDs := strings.Split(pluginHandler.Id, "-")
-	if len(pHIDs) > 0 {
-		id, err := strconv.Atoi(pHIDs[len(pHIDs)-1])
-		if err != nil {
-			driverConfig.CoreConfig.Log.Println("Setting default handler id for initial broadcasting.")
-		} else {
-			pHID = id
-		}
+	pHID := pluginHandler.Id
+	if pHID < 0 {
+		pHID = 0
 	}
 	if pHID != 0 {
-		driverConfig.CoreConfig.Log.Printf("Initial broadcasting not supported for kernel id: %s\n", pluginHandler.Id)
+		driverConfig.CoreConfig.Log.Printf("Initial broadcasting not supported for kernel id: %s\n", pluginHandler.KernelId)
 		return
 	}
 	for {
@@ -1514,12 +1567,23 @@ func (pluginHandler *PluginHandler) sendInitBroadcast(driverConfig *config.Drive
 		time.Sleep(5 * time.Second)
 	}
 	response := ""
+	region := ""
+	if len(driverConfig.CoreConfig.Regions) > 0 {
+		region = driverConfig.CoreConfig.Regions[0]
+		if region == "" {
+			region = "west"
+		}
+	}
 	for k, v := range driverConfig.CoreConfig.CertCache.Items() {
 		if v != nil && v.NotAfter != nil && !(*v.NotAfter).IsZero() && (*v.LastUpdate).IsZero() {
 			info := fmt.Sprintf("%d-%02d-%02dT%02d:%02d:%02d",
 				v.NotAfter.Year(), v.NotAfter.Month(), v.NotAfter.Day(),
 				v.NotAfter.Hour(), v.NotAfter.Minute(), v.NotAfter.Second())
-			response = response + fmt.Sprintf("Cert %s expires on %s\n", k, info)
+			if region != "" {
+				response = response + fmt.Sprintf("Cert %s expires on %s for region %s\n", k, info, region)
+			} else {
+				response = response + fmt.Sprintf("Cert %s expires on %s\n", k, info)
+			}
 			tiNow := time.Now()
 			v.LastUpdate = &tiNow
 		}
@@ -1583,10 +1647,15 @@ func (pluginHandler *PluginHandler) HandleChat(driverConfig *config.DriverConfig
 			driverConfig.CoreConfig.Log.Println("Kernel received nil message")
 			continue
 		}
-		if msg.KernelId == nil || *(msg.KernelId) == "" {
-			msg.KernelId = &pluginHandler.Id
+		if msg.KernelId == nil || *msg.KernelId == "" {
+			msg.KernelId = &pluginHandler.KernelId
 		}
-		driverConfig.CoreConfig.Log.Println("Kernel received message from chat.")
+		if eUtils.RefLength(msg.Response) > 0 || msg.HookResponse != nil {
+			routinglog.LogRouting(driverConfig.CoreConfig.Log, "Kernel received chat response.")
+		} else {
+			routinglog.LogRouting(driverConfig.CoreConfig.Log, "Kernel received chat request.")
+		}
+		routinglog.LogRouting(driverConfig.CoreConfig.Log, "Kernel received message from chat.")
 		if eUtils.RefEquals(msg.Name, "SHUTDOWN") {
 			driverConfig.CoreConfig.Log.Println("Shutting down chat receiver.")
 			for _, p := range *pluginHandler.Services {
@@ -1594,7 +1663,7 @@ func (pluginHandler *PluginHandler) HandleChat(driverConfig *config.DriverConfig
 					go func(p *PluginHandler) {
 						success := safeChannelSend(p.ConfigContext.ChatSenderChan, &tccore.ChatMsg{
 							Name:     msg.Name,
-							KernelId: &pluginHandler.Id,
+							KernelId: &pluginHandler.KernelId,
 						}, "SHUTDOWN plugin chat receiver", driverConfig.CoreConfig.Log)
 						if !success {
 							driverConfig.CoreConfig.Log.Printf("Failed to send shutdown message to plugin: %s\n", p.Name)
@@ -1605,23 +1674,45 @@ func (pluginHandler *PluginHandler) HandleChat(driverConfig *config.DriverConfig
 			}
 			return
 		}
+		if eUtils.RefLength(msg.Name) > 0 {
+			sendingPlugin, ok := (*pluginHandler.Services)[*msg.Name]
+			if ok && sendingPlugin != nil && sendingPlugin.State != 1 {
+				response := fmt.Sprintf("Request will not be processed until the sending plugin %s is running.", *msg.Name)
+				msg.Response = &response
+				driverConfig.CoreConfig.Log.Printf("Rejecting chat request from plugin %s because it is not running.\n", *msg.Name)
+				if sendingPlugin.ConfigContext != nil && sendingPlugin.ConfigContext.ChatSenderChan != nil {
+					go safeChannelSend(sendingPlugin.ConfigContext.ChatSenderChan, msg, "sender not running response", driverConfig.CoreConfig.Log)
+				} else {
+					driverConfig.CoreConfig.Log.Printf("Unable to return rejected request to plugin %s.\n", *msg.Name)
+				}
+				continue
+			}
+		}
 
 		if msg.Query == nil {
 			driverConfig.CoreConfig.Log.Println("No query provided in chat message.")
 			continue
 		}
 		for _, q := range *msg.Query {
-			driverConfig.CoreConfig.Log.Println("Kernel processing chat query.")
+			routinglog.LogRouting(driverConfig.CoreConfig.Log, "Kernel processing chat query.")
 			queryPlugin := strings.Split(q, ":")
 			if len(queryPlugin) == 0 {
 				driverConfig.CoreConfig.Log.Println("No plugin specified in query.")
 				continue
 			}
-			if plugin, ok := (*pluginHandler.Services)[queryPlugin[0]]; ok && plugin.State == 1 {
-				driverConfig.CoreConfig.Log.Printf("Sending query to service: %s.\n", plugin.Name)
+			pluginQuery := queryPlugin[0]
+			_, hasLocalPlugin := (*pluginHandler.Services)[pluginQuery]
+			localTarget := msg.TargetPod == nil || strings.TrimSpace(*msg.TargetPod) == "" || strings.TrimSpace(*msg.TargetPod) == pluginHandler.KernelId || (pluginHandler.Id >= 0 && strings.TrimSpace(*msg.TargetPod) == strconv.Itoa(pluginHandler.Id))
+			if vicoPlugin, ok := (*pluginHandler.Services)["vico"]; (!hasLocalPlugin || !localTarget) && ok && vicoPlugin.State == 1 && msg.TrcdbExchange == nil && !eUtils.RefEquals(&pluginQuery, "trcshtalk") {
+				pluginQuery = "vico"
+				// q = "vico"
+			}
+			if plugin, ok := (*pluginHandler.Services)[pluginQuery]; ok && plugin.State == 1 {
+				routinglog.LogRouting(driverConfig.CoreConfig.Log, "Sending query to service: %s.\n", plugin.Name)
 				newMsg := &tccore.ChatMsg{
 					Name:          &q,
-					KernelId:      &pluginHandler.Id,
+					KernelId:      &pluginHandler.KernelId,
+					TargetPod:     msg.TargetPod,
 					Query:         &[]string{},
 					TrcdbExchange: msg.TrcdbExchange,
 					StatisticsDoc: msg.StatisticsDoc,

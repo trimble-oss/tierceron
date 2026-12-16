@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/trimble-oss/tierceron-core/v2/buildopts/memonly"
 	"github.com/trimble-oss/tierceron-core/v2/buildopts/memprotectopts"
 	eUtils "github.com/trimble-oss/tierceron/pkg/utils"
 	"github.com/trimble-oss/tierceron/pkg/utils/config"
@@ -55,8 +56,14 @@ func GetJSONFromClientByGet(config *coreconfig.CoreConfig, httpClient *http.Clie
 	request, err := http.NewRequest("GET", address, body)
 	if err != nil {
 		eUtils.LogErrorObject(config, err, false)
+		return nil, 0, err
 	}
 	for headerkey, headervalue := range headers {
+		if memonly.IsMemonly() && (strings.EqualFold(headerkey, "Authorization") || strings.EqualFold(headerkey, "X-Vault-Token")) {
+			if err := memprotectopts.MemProtect(nil, &headervalue); err != nil {
+				return nil, 0, err
+			}
+		}
 		request.Header.Set(headerkey, headervalue)
 	}
 	// request.Header.Set("Accept", "application/json")
@@ -64,7 +71,10 @@ func GetJSONFromClientByGet(config *coreconfig.CoreConfig, httpClient *http.Clie
 	response, err := httpClient.Do(request)
 	if err != nil {
 		eUtils.LogErrorObject(config, err, false)
-		return nil, response.StatusCode, err
+		if response != nil {
+			return nil, response.StatusCode, err
+		}
+		return nil, 0, err
 	}
 	if response.Body != nil {
 		defer response.Body.Close()
@@ -95,8 +105,14 @@ func GetJSONFromClientByPost(config *coreconfig.CoreConfig, httpClient *http.Cli
 	request, err := http.NewRequest("POST", address, body)
 	if err != nil {
 		eUtils.LogErrorObject(config, err, false)
+		return nil, 0, err
 	}
 	for headerkey, headervalue := range headers {
+		if memonly.IsMemonly() && (strings.EqualFold(headerkey, "Authorization") || strings.EqualFold(headerkey, "X-Vault-Token")) {
+			if err := memprotectopts.MemProtect(nil, &headervalue); err != nil {
+				return nil, 0, err
+			}
+		}
 		request.Header.Set(headerkey, headervalue)
 	}
 	// request.Header.Set("Accept", "application/json")
@@ -117,14 +133,57 @@ func GetJSONFromClientByPost(config *coreconfig.CoreConfig, httpClient *http.Cli
 	case http.StatusUnauthorized:
 		return nil, response.StatusCode, fmt.Errorf("http auth failure: %d", response.StatusCode)
 	case http.StatusOK:
-		jsonDataFromHttp, err := io.ReadAll(response.Body)
+		var jsonDataFromHttp []byte
+		var lockedTokens map[string]string
+		tokenKeys := []string{"access_token", "refresh_token", "id_token"}
+		if memonly.IsMemonly() {
+			// Obtain locked memory first; token bytes are received directly
+			// into protected storage and never land in unprotected memory.
+			jsonDataFromHttp, err = memprotectopts.LockedReadAll(response.Body)
+			if err == nil {
+				// Pull tokens out of the locked body and redact them so the
+				// unmarshal below cannot copy them to unprotected memory.
+				lockedTokens, err = memprotectopts.ExtractLockedStrings(jsonDataFromHttp, tokenKeys...)
+				if err != nil {
+					memprotectopts.LockedFree(jsonDataFromHttp)
+				}
+			}
+		} else {
+			jsonDataFromHttp, err = io.ReadAll(response.Body)
+		}
 		if err != nil {
 			eUtils.LogErrorObject(config, err, false)
+			return nil, response.StatusCode, err
 		}
 
-		err = json.Unmarshal([]byte(jsonDataFromHttp), &jsonData)
+		err = json.Unmarshal(jsonDataFromHttp, &jsonData)
+		if memonly.IsMemonly() {
+			if freeErr := memprotectopts.LockedFree(jsonDataFromHttp); freeErr != nil {
+				// Content is already erased; releasing failed, keep going.
+				eUtils.LogErrorObject(config, freeErr, false)
+			}
+		}
 		if err != nil {
 			eUtils.LogErrorObject(config, err, false)
+			return nil, response.StatusCode, err
+		}
+		if memonly.IsMemonly() {
+			for key, lockedToken := range lockedTokens {
+				jsonData[key] = lockedToken
+			}
+			for _, key := range tokenKeys {
+				if _, extracted := lockedTokens[key]; extracted {
+					continue
+				}
+				// Protect any value not handled by locked extraction. Its
+				// decoded source may already be shared and cannot be erased.
+				if token, ok := jsonData[key].(string); ok {
+					if err := memprotectopts.MemProtect(nil, &token); err != nil {
+						return nil, response.StatusCode, err
+					}
+					jsonData[key] = token
+				}
+			}
 		}
 
 		return jsonData, response.StatusCode, nil
@@ -145,19 +204,20 @@ func LoadBaseTemplate(driverConfig *config.DriverConfig, templateResult *extract
 		cds = new(vcutils.ConfigDataStore)
 		goMod.Version = goMod.Version + "***X-Mode"
 		servicePath := fmt.Sprintf("%s/%s", service, service)
-		cds.Init(driverConfig.CoreConfig, goMod, true, true, project, commonPaths, servicePath) // CommonPaths = "" - empty - not needed for tenant config
+		cds.Init(driverConfig.CoreConfig, goMod, true, true, project, false, commonPaths, servicePath) // CommonPaths = "" - empty - not needed for tenant config
 	}
 
 	var errSeed error
-	_, _, _, templateResult.TemplateDepth, errSeed = extract.ToSeed(driverConfig, goMod,
+	_, _, _, templateResult.TemplateDepth, errSeed = extract.ToSeed(
+		driverConfig, goMod,
 		cds,
 		templatePath,
 		project,
 		service,
 		true,
-		&(templateResult.InterfaceTemplateSection),
-		&(templateResult.ValueSection),
-		&(templateResult.SecretSection),
+		&templateResult.InterfaceTemplateSection,
+		&templateResult.ValueSection,
+		&templateResult.SecretSection,
 	)
 
 	return errSeed
@@ -288,7 +348,10 @@ func GetPluginToolConfig(driverConfig *config.DriverConfig, mod *helperkv.Modifi
 	for k, v := range pluginToolConfig {
 		if _, okStr := v.(string); okStr {
 			v2 := strings.Clone(v.(string))
-			memprotectopts.MemProtect(nil, &v2)
+			// Keep the protected configuration independent of the source.
+			if err := memprotectopts.MemProtectMove(nil, &v2); err != nil {
+				return nil, err
+			}
 			pluginEnvConfigClone[k] = v2
 		} else {
 			// Safe to share...
@@ -299,7 +362,9 @@ func GetPluginToolConfig(driverConfig *config.DriverConfig, mod *helperkv.Modifi
 	for k, v := range pluginConfig {
 		if _, okStr := v.(string); okStr {
 			v2 := strings.Clone(v.(string))
-			memprotectopts.MemProtect(nil, &v2)
+			if err := memprotectopts.MemProtectMove(nil, &v2); err != nil {
+				return nil, err
+			}
 			pluginEnvConfigClone[k] = v2
 		} else {
 			// Safe to share...
@@ -331,7 +396,9 @@ func GetPluginToolConfig(driverConfig *config.DriverConfig, mod *helperkv.Modifi
 		for k, v := range ptc1 {
 			if _, okStr := v.(string); okStr {
 				v2 := strings.Clone(v.(string))
-				memprotectopts.MemProtect(nil, &v2)
+				if err := memprotectopts.MemProtectMove(nil, &v2); err != nil {
+					return nil, err
+				}
 				pluginEnvConfigClone[k] = v2
 			} else {
 				// Safe to share...

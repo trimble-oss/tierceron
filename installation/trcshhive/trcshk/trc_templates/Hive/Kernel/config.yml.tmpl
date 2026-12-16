@@ -1,5 +1,7 @@
 agent_role: {{ .agent_role }}
 vault_addr: {{ .vault_addr }}
 agent_env: {{ .agent_env }} 
+trcshtalk_mode: {{or .trcshtalk_mode "trcshtalkback"}}
+trcdb_mode: {{or .trcdb_mode "full"}}
 deployments: {{ .deployments }}
 region: {{ .region }}

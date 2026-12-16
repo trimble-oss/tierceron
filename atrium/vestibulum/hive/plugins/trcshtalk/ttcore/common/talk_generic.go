@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	tccore "github.com/trimble-oss/tierceron-core/v2/core"
@@ -19,6 +20,16 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
+
+var trcshTalkMessageLoggingActive atomic.Bool
+
+func SetTrcshTalkMessageLoggingActive(active bool) {
+	trcshTalkMessageLoggingActive.Store(active)
+}
+
+func IsTrcshTalkMessageLoggingActive() bool {
+	return trcshTalkMessageLoggingActive.Load()
+}
 
 // StartTrashTalkingGeneric is a minimal generic version of the loop that previously
 // used concrete protobuf types. All pb specifics are pushed into the provided callbacks.
@@ -82,19 +93,17 @@ func StartTrashTalkingGeneric(
 		if err != nil {
 			continue
 		}
-		go func(r any) {
-			tb := talkBack(r)
-			reply := makeReply(r, tb)
-			retry := 0
-		retryReply:
-			if _, err := process(reply, false); err != nil {
-				if retry < maxRetries {
-					retry++
-					time.Sleep(3 * time.Second)
-					goto retryReply
-				}
+		tb := talkBack(inbound)
+		reply := makeReply(inbound, tb)
+		retry := 0
+	retryReply:
+		if _, err := process(reply, false); err != nil {
+			if retry < maxRetries {
+				retry++
+				time.Sleep(3 * time.Second)
+				goto retryReply
 			}
-		}(inbound)
+		}
 	}
 }
 
@@ -164,6 +173,7 @@ func ProcessTrcshTalkRequestGeneric(
 	tlsConfigProvider func(serverName string, certBytes []byte) (*tls.Config, error),
 	newClient func(*grpc.ClientConn) any,
 	invokeDiagnostics func(client any, ctx context.Context, req proto.Message) (proto.Message, error),
+	requestContexts ...context.Context,
 ) (proto.Message, error) {
 	if ctx == nil {
 		return nil, errors.New("nil config context")
@@ -186,6 +196,9 @@ func ProcessTrcshTalkRequestGeneric(
 		req.Header.Set("Content-Type", "application/json")
 		if ttbToken != nil {
 			req.Header.Set("Authorization", *ttbToken)
+		}
+		if supportedDeployments := SupportedDeploymentsCSV(ctx); supportedDeployments != "" {
+			req.Header.Set("X-Trc-Supported-Deployments", supportedDeployments)
 		}
 	retrypostgrpc:
 		client := &http.Client{Timeout: time.Minute}
@@ -269,7 +282,7 @@ func ProcessTrcshTalkRequestGeneric(
 		}
 		mashupCertPool := x509.NewCertPool()
 		mashupCertPool.AddCert(mashupClientCert)
-		tlsCfg = &tls.Config{ServerName: serverName, RootCAs: mashupCertPool}
+		tlsCfg = &tls.Config{ServerName: serverName, RootCAs: mashupCertPool, MinVersion: tls.VersionTLS12}
 	}
 	conn, err := grpc.Dial(fmt.Sprintf("%s:%d", serverName, port),
 		grpc.WithDefaultCallOptions(),
@@ -280,7 +293,20 @@ func ProcessTrcshTalkRequestGeneric(
 	}
 	defer conn.Close()
 	client := newClient(conn)
-	diagRes, err := invokeDiagnostics(client, context.Background(), diagReq)
+	callCtx := context.Background()
+	if len(requestContexts) > 0 && requestContexts[0] != nil {
+		callCtx = requestContexts[0]
+	}
+	if ttbToken != nil {
+		callCtx = WithTTBTokenOutgoingContext(callCtx, *ttbToken)
+	}
+	if supportedDeployments := SupportedDeploymentsCSV(ctx); supportedDeployments != "" {
+		callCtx = WithSupportedDeploymentsOutgoingContext(callCtx, supportedDeployments)
+	}
+	callCtx = WithHubClientPodOutgoingContext(callCtx, ctx)
+	callCtx = WithHubClientStatefulSetOutgoingContext(callCtx, ctx)
+	callCtx = withOutgoingMetadata(callCtx, HubClientRegionMetadataKey, NormalizeRegion(ctx.Region))
+	diagRes, err := invokeDiagnostics(client, callCtx, diagReq)
 	if err != nil {
 		ctx.Log.Printf("ProcessTrcshTalkRequestGeneric: bad response: %v\n", err)
 		return nil, err
