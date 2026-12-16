@@ -31,6 +31,12 @@ import (
 	"github.com/trimble-oss/tierceron/pkg/vaulthelper/kv"
 )
 
+// GetIdColumnType - this is a test config setup function.
+func GetIdColumnType(table string) any {
+	//	var idType sqles.Type = sqles.Text
+	return sqles.Text // or sqles.Int64
+}
+
 // Folder prefix for _seed and _templates.  This function takes a list of paths and looking
 // at the first entry, retrieve an embedded folder prefix.
 func GetFolderPrefix(custom []string) string {
@@ -121,7 +127,7 @@ func TableGrantNotify(tfmContext flowcore.FlowMachineContext, tableName string) 
 
 // Used to define a database interface for querying TrcDb.
 // Builds interface for TrcDB
-func BuildInterface(driverConfig *config.DriverConfig, goMod *kv.Modifier, tfmContextInterface any, vaultDatabaseConfig map[string]any, serverListenerInterface any) error {
+func BuildInterface(flowMachineInitContext *flowcore.FlowMachineInitContext, driverConfig *config.DriverConfig, goMod *kv.Modifier, tfmContextInterface any, vaultDatabaseConfig map[string]any, serverListenerInterface any) error {
 	serverListener := serverListenerInterface.(server.ServerEventListener)
 	tfmContext := tfmContextInterface.(*trcflowcore.TrcFlowMachineContext)
 	interfaceUrl, parseErr := url.Parse(vaultDatabaseConfig["vaddress"].(string))
@@ -146,19 +152,19 @@ func BuildInterface(driverConfig *config.DriverConfig, goMod *kv.Modifier, tfmCo
 		eUtils.LogErrorMessage(driverConfig.CoreConfig, "Missing port. Failing to start interface", false)
 		return errors.New("Missing port for interface")
 	}
-	eUtils.LogInfo(driverConfig.CoreConfig, "Starting SQL Interface.")
+	eUtils.LogInfo(driverConfig.CoreConfig, "Preparing harbinger listener; listener start has not been requested yet.")
 	engine := sqle.NewDefault(
 		sqles.NewDatabaseProvider(
 			tfmContext.TierceronEngine.Database,
 			information_schema.NewInformationSchemaDatabase(),
-		))
+		),
+	)
 	engine.Analyzer.Catalog.MySQLDb.SetPersister(&mysql_db.NoopPersister{})
 
 	eUtils.LogInfo(driverConfig.CoreConfig, "Loading cert from vault.")
 	pwd, _ := os.Getwd()
 
 	// Grab certs
-	driverConfig.CoreConfig.WantCerts = true
 	_, certData, certLoaded, ctErr := trcutil.ConfigTemplate(driverConfig, goMod, strings.Split(pwd, "tierceron")[0]+"tierceron/trcvault/trc_templates/Common/servicecert.crt.mf.tmpl", true, "Common", "servicecert", true, true)
 	if ctErr != nil || !certLoaded || len(certData) == 0 {
 		if ctErr != nil {
@@ -221,7 +227,7 @@ func BuildInterface(driverConfig *config.DriverConfig, goMod *kv.Modifier, tfmCo
 
 	dbserver, serverErr := server.NewServer(serverConfig, engine, server.DefaultSessionBuilder, serverListener)
 	if serverErr != nil {
-		eUtils.LogErrorMessage(driverConfig.CoreConfig, "Failed to start server:"+serverErr.Error(), false)
+		eUtils.LogErrorMessage(driverConfig.CoreConfig, "Failed to create harbinger listener:"+serverErr.Error(), false)
 		if driverConfig.CoreConfig.IsEditor {
 			os.Exit(-1)
 		}
@@ -245,14 +251,14 @@ func BuildInterface(driverConfig *config.DriverConfig, goMod *kv.Modifier, tfmCo
 			}
 		}
 
-		cidrBlockSlice := strings.Split(vaultDatabaseConfig["cidrblock"].(string), ",")
-		for _, cidrBlock := range cidrBlockSlice {
+		cidrBlockSlice := strings.SplitSeq(vaultDatabaseConfig["cidrblock"].(string), ",")
+		for cidrBlock := range cidrBlockSlice {
 			dfsUserCreated := ""
 			cidrBlock = strings.TrimSpace(cidrBlock)
 
 			maxRetries := 3
 			var queryErr error
-			for attempt := 0; attempt < maxRetries; attempt++ {
+			for attempt := range maxRetries {
 				_, _, _, queryErr = engineQuery(engine, ctx, "CREATE USER '"+vaultDatabaseConfig["dbuser"].(string)+"'@'"+cidrBlock+"' IDENTIFIED BY '"+vaultDatabaseConfig["dbpassword"].(string)+"'")
 
 				if queryErr == nil {
@@ -410,7 +416,7 @@ func BuildInterface(driverConfig *config.DriverConfig, goMod *kv.Modifier, tfmCo
 										}
 									}
 									if len(grant) == 0 {
-										grant, grantErr = BuildOptions.BuildTableGrant(tableN)
+										grant, grantErr = flowMachineInitContext.BuildTableGrant(tableN)
 									}
 									// Override the default grant when provided.
 									if grantErr == nil {
@@ -447,7 +453,7 @@ func BuildInterface(driverConfig *config.DriverConfig, goMod *kv.Modifier, tfmCo
 					}
 					// Notify that the table grant has been provided.
 					if tablePermsGiven && tableName != "" {
-						BuildOptions.TableGrantNotify(tfmContext, tableName)
+						flowMachineInitContext.TableGrantNotify(tfmContext, tableName)
 					}
 
 					_, _, _, queryErr = engineQuery(engine, ctx, "FLUSH PRIVILEGES")
@@ -501,7 +507,7 @@ func BuildInterface(driverConfig *config.DriverConfig, goMod *kv.Modifier, tfmCo
 
 	go dbserver.Start()
 
-	driverConfig.CoreConfig.Log.Println("SQL Interface Started.")
+	driverConfig.CoreConfig.Log.Println("Harbinger listener start requested; serving readiness is not confirmed by this message.")
 permsfailure:
 	return nil
 }

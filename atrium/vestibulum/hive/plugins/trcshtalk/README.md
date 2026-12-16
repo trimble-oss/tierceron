@@ -1,20 +1,44 @@
-# Introduction 
-TODO: Give a short introduction of your project. Let this section explain the objectives or the motivation behind this project. 
+# trcshtalk
 
-# Getting Started
-TODO: Guide users through getting your code up and running on their own system. In this section you can talk about:
-1.	Installation process
-2.	Software dependencies
-3.	Latest releases
-4.	API references
+A Tierceron diagnostics and talkback plugin for use with [Tierceron](https://github.com/trimble-oss/tierceron), providing gRPC-based health and plugin diagnostic capabilities.
 
-# Build and Test
-TODO: Describe and show how to build your code and run the tests. 
+## Overview
 
-# Contribute
-TODO: Explain how other users and developers can contribute to make your code better. 
+`trcshtalk` is a Go-based plugin that coordinates diagnostics across the Tierceron ecosystem. It exposes gRPC services and talkback flows for health checks and plugin-specific diagnostics, including integrations for components such as `trcdb`, `rainier`, and `ninja`.
 
-If you want to learn more about creating good readme files then refer the following [guidelines](https://docs.microsoft.com/en-us/azure/devops/repos/git/create-a-readme?view=azure-devops). You can also seek inspiration from the below readme files:
-- [ASP.NET Core](https://github.com/aspnet/Home)
-- [Visual Studio Code](https://github.com/Microsoft/vscode)
-- [Chakra Core](https://github.com/Microsoft/ChakraCore)
+## Prerequisites
+
+- Go 1.26+
+- Access to a configured Tierceron or `trcshk` environment
+- Protobuf and gRPC tooling if you need to regenerate SDK files
+- Local configuration and TLS materials for standalone execution
+
+## Building
+
+Build the plugin:
+
+```sh
+make trcshtalk
+```
+
+If the protobuf contracts change, regenerate the generated files with:
+
+```sh
+make protobuf
+```
+
+## Usage
+
+This plugin is deployed as part of the Tierceron infrastructure. For local standalone runs, the entrypoint reads `config.yml` plus certificate material from `local_config/` before starting the diagnostics service.
+
+### trcshtalk_mode
+
+The supported public run modes are:
+
+- `trcshtalkback`: starts only the outbound talkback loop to the external trcshtalk system. It does not start the local gRPC server.
+- `trcshtalkhubclient`: starts only a client that connects to the local hub. It does not start the remote talkback loop or the local gRPC server.
+- `trcshtalkhub`: starts the remote talkback loop and the local gRPC hub service for other clients to connect to. Clients querying a server running in `trcshtalkhub` mode must provide a matching `ttb_token`.
+
+## License
+
+This project is licensed under the MIT License. See [LICENSE](LICENSE) for details.

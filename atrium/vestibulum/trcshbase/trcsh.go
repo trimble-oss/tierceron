@@ -2,6 +2,7 @@ package trcshbase
 
 import (
 	"bytes"
+	_ "encoding/base64"
 	"errors"
 	"flag"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,8 +21,11 @@ import (
 	"time"
 
 	"github.com/danieljoos/wincred"
+	cmap "github.com/orcaman/concurrent-map/v2"
+	"github.com/trimble-oss/tierceron-core/v2/buildopts/kernelopts"
 	"github.com/trimble-oss/tierceron-core/v2/buildopts/memonly"
-	"github.com/trimble-oss/tierceron-core/v2/buildopts/memprotectopts"
+	corememprotectopts "github.com/trimble-oss/tierceron-core/v2/buildopts/memprotectopts"
+	"github.com/trimble-oss/tierceron-core/v2/buildopts/plugincoreopts"
 	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig"
 	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig/cache"
 	prod "github.com/trimble-oss/tierceron-core/v2/prod"
@@ -28,14 +33,13 @@ import (
 	"github.com/trimble-oss/tierceron-core/v2/trcshfs/trcshio"
 	"github.com/trimble-oss/tierceron-hat/cap"
 	captiplib "github.com/trimble-oss/tierceron-hat/captip/captiplib"
-	"github.com/trimble-oss/tierceron/atrium/vestibulum/pluginutil"
 	"github.com/trimble-oss/tierceron/atrium/vestibulum/trcdb/trcplgtoolbase"
 	"github.com/trimble-oss/tierceron/atrium/vestibulum/trcsh/deployutil"
 	kube "github.com/trimble-oss/tierceron/atrium/vestibulum/trcsh/kube/native"
 	"github.com/trimble-oss/tierceron/atrium/vestibulum/trcsh/trcshauth"
 	"github.com/trimble-oss/tierceron/buildopts/coreopts"
 	"github.com/trimble-oss/tierceron/buildopts/deployopts"
-	"github.com/trimble-oss/tierceron/buildopts/kernelopts"
+	"github.com/trimble-oss/tierceron/buildopts/memprotectopts"
 	"github.com/trimble-oss/tierceron/pkg/capauth"
 	"github.com/trimble-oss/tierceron/pkg/cli/trcconfigbase"
 	"github.com/trimble-oss/tierceron/pkg/cli/trcinitbase"
@@ -43,17 +47,19 @@ import (
 	"github.com/trimble-oss/tierceron/pkg/cli/trcsubbase"
 	"github.com/trimble-oss/tierceron/pkg/core/util"
 	"github.com/trimble-oss/tierceron/pkg/core/util/hive"
+	trcshcmdhcore "github.com/trimble-oss/tierceron/pkg/core/util/hive/plugins/trcshcmd/hcore"
 	eUtils "github.com/trimble-oss/tierceron/pkg/utils"
 	"github.com/trimble-oss/tierceron/pkg/utils/config"
 	"gopkg.in/yaml.v2"
-
-	helperkv "github.com/trimble-oss/tierceron/pkg/vaulthelper/kv"
 )
 
 var (
 	gAgentConfig        *capauth.AgentConfigs = nil
 	gTrcshConfig        *capauth.TrcShConfig
+	gTrcshConfigOnce    sync.Once
 	kernelPluginHandler *hive.PluginHandler = nil
+	logEnvOnce          sync.Once
+	deployCtlSeenLines  = cmap.New[struct{}]()
 )
 
 var MODE_PERCH_STR string = string([]byte{cap.MODE_PERCH})
@@ -62,12 +68,46 @@ const (
 	YOU_SHALL_NOT_PASS = "you shall not pass"
 )
 
+func kubectlCommandTimeout(args []string) time.Duration {
+	if len(args) > 1 {
+		switch args[1] {
+		case "wait", "scale":
+			return 11 * time.Minute
+		case "rollout":
+			if len(args) > 2 && args[2] == "status" {
+				return 11 * time.Minute
+			}
+		}
+	}
+	return 15 * time.Second
+}
+
 func CreateLogFile() (*log.Logger, error) {
 	var f *os.File
 	var logPrefix string = "[DEPLOY]"
 	if kernelopts.BuildOptions.IsKernel() {
 		logPrefix = "[trcshk]"
-		f = os.Stdout
+		// Check if running in Kubernetes
+		_, aksExists := os.LookupEnv("KUBERNETES_SERVICE_HOST")
+		_, k8sSecretsExists := os.Stat("/var/run/secrets/kubernetes.io")
+
+		if aksExists || k8sSecretsExists == nil {
+			// Running in AKS/Kubernetes - use stdout (original behavior)
+			f = os.Stdout
+		} else {
+			// Kernel but not AKS - use trcsh.log file
+			logFile := "./trcsh.log"
+			var errOpenFile error
+			f, errOpenFile = os.OpenFile(logFile, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+			if errOpenFile != nil {
+				return nil, errOpenFile
+			}
+
+			// For kernelz mode (editor), redirect stderr to the log file to keep TUI clean
+			if kernelopts.BuildOptions.IsKernelZ() {
+				os.Stderr = f
+			}
+		}
 	} else {
 		logFile := "./" + coreopts.BuildOptions.GetFolderPrefix(nil) + "deploy.log"
 		if _, err := os.Stat("/var/log/"); os.IsNotExist(err) && logFile == "/var/log/"+coreopts.BuildOptions.GetFolderPrefix(nil)+"deploy.log" {
@@ -89,6 +129,8 @@ func TrcshInitConfig(driverConfigPtr *config.DriverConfig,
 	useMemCache bool,
 	outputMemCache bool,
 	isShell bool,
+	deploymentConfig *map[string]any,
+	isTraceless bool,
 	logger ...*log.Logger,
 ) (*capauth.TrcshDriverConfig, error) {
 	if len(env) == 0 {
@@ -100,7 +142,13 @@ func TrcshInitConfig(driverConfigPtr *config.DriverConfig,
 
 	regions := []string{}
 	if (kernelopts.BuildOptions != nil && kernelopts.BuildOptions.IsKernel()) || strings.HasPrefix(env, "staging") || strings.HasPrefix(env, "prod") || strings.HasPrefix(env, "dev") {
-		prod.SetProdByEnv(env)
+		if isTraceless && strings.Contains(env, "staging") {
+			// Dev environments have a 'staging' launch area.
+			// traceless mode allows this special staging environment to work in dev environment.
+			prod.SetProd(false)
+		} else {
+			prod.SetProdByEnv(env)
+		}
 
 		supportedRegions := eUtils.GetSupportedProdRegions()
 		if region != "" {
@@ -114,6 +162,23 @@ func TrcshInitConfig(driverConfigPtr *config.DriverConfig,
 				fmt.Fprintln(os.Stderr, "Unsupported region: "+region)
 				return nil, errors.New("Unsupported region: " + region)
 			}
+		}
+	}
+
+	// Default to the configured default region if empty
+	defaultRegion := ""
+	if coreopts.BuildOptions != nil && coreopts.BuildOptions.GetDefaultRegion != nil {
+		defaultRegion = coreopts.BuildOptions.GetDefaultRegion()
+	}
+
+	if len(regions) == 0 {
+		regions = []string{defaultRegion}
+	}
+
+	// Replace any default region with empty string
+	if len(defaultRegion) > 0 {
+		for i, r := range regions {
+			regions[i] = strings.ReplaceAll(r, defaultRegion, "")
 		}
 	}
 
@@ -144,6 +209,11 @@ func TrcshInitConfig(driverConfigPtr *config.DriverConfig,
 				gTokenCache.IsEmpty() {
 				gTokenCache = (*driverConfigPtr).CoreConfig.TokenCache
 			}
+			if driverConfigPtr.CoreConfig.CertCache != nil &&
+				!(*driverConfigPtr).CoreConfig.CertCache.IsEmpty() &&
+				gCertCache.IsEmpty() {
+				gCertCache = (*driverConfigPtr).CoreConfig.CertCache
+			}
 			if driverConfigPtr.CoreConfig.Regions == nil && len(regions) > 0 {
 				driverConfigPtr.CoreConfig.Regions = regions
 			}
@@ -155,8 +225,10 @@ func TrcshInitConfig(driverConfigPtr *config.DriverConfig,
 		isDrone = driverConfigPtr.IsDrone
 	}
 	if !isEditor {
-		fmt.Fprintln(os.Stderr, "trcsh env: "+env)
-		fmt.Fprintf(os.Stderr, "trcsh regions: %s\n", strings.Join(regions, ", "))
+		logEnvOnce.Do(func() {
+			fmt.Fprintln(os.Stderr, "trcsh env: "+env)
+			fmt.Fprintf(os.Stderr, "trcsh regions: %s\n", strings.Join(regions, ", "))
+		})
 	}
 
 	if trcshMemFs == nil {
@@ -169,6 +241,7 @@ func TrcshInitConfig(driverConfigPtr *config.DriverConfig,
 				IsShell:       isShell,
 				IsEditor:      isEditor,
 				TokenCache:    gTokenCache,
+				CertCache:     gCertCache,
 				Insecure:      false,
 				Env:           env,
 				EnvBasis:      eUtils.GetEnvBasis(env),
@@ -187,8 +260,13 @@ func TrcshInitConfig(driverConfigPtr *config.DriverConfig,
 			PathParam:         pathParam, // Make available to trcplgtool
 		},
 	}
-	if driverConfigPtr != nil && driverConfigPtr.CoreConfig != nil {
-		trcshDriverConfig.DriverConfig.CoreConfig.CurrentTokenNamePtr = driverConfigPtr.CoreConfig.CurrentTokenNamePtr
+	if driverConfigPtr != nil {
+		if driverConfigPtr.CoreConfig != nil {
+			trcshDriverConfig.DriverConfig.CoreConfig.CurrentTokenNamePtr = driverConfigPtr.CoreConfig.CurrentTokenNamePtr
+		}
+	}
+	if deploymentConfig != nil {
+		trcshDriverConfig.DriverConfig.DeploymentConfig = deploymentConfig
 	}
 
 	return trcshDriverConfig, nil
@@ -197,18 +275,33 @@ func TrcshInitConfig(driverConfigPtr *config.DriverConfig,
 // Logging of deployer controller activities..
 func deployerCtlEmote(featherCtx *cap.FeatherContext, ctlFlapMode string, msg string) {
 	if strings.HasSuffix(ctlFlapMode, cap.CTL_COMPLETE) {
+		deployCtlSeenLines.Clear()
 		cap.FeatherCtlEmit(featherCtx, MODE_PERCH_STR, *featherCtx.SessionIdentifier, true)
-		eUtils.LogSyncAndExit(featherCtx.Log, "Deployment controller complete - exiting with code 0", 0)
+		if eUtils.IsWindows() || kernelopts.BuildOptions.IsKernel() {
+			featherCtx.Log.Println("Deployment controller complete")
+			return
+		} else {
+			eUtils.LogSyncAndExit(featherCtx.Log, "Deployment controller complete - exiting with code 0\n", 0)
+		}
 	}
 
 	if len(ctlFlapMode) > 0 && ctlFlapMode[0] == cap.MODE_FLAP {
-		fmt.Fprintf(os.Stderr, "%s\n", msg)
+		emitKey := strings.TrimSpace(msg)
+		if len(emitKey) == 0 || deployCtlSeenLines.SetIfAbsent(emitKey, struct{}{}) {
+			fmt.Fprintf(os.Stderr, "%s\n", msg)
+		}
 	}
 	deployerID, _ := deployopts.BuildOptions.GetDecodedDeployerId(*featherCtx.SessionIdentifier)
 	featherCtx.Log.Printf("deployer: %s ctl: %s  msg: %s\n", deployerID, ctlFlapMode, strings.Trim(msg, "\n"))
 	if strings.Contains(msg, "encountered errors") {
+		deployCtlSeenLines.Clear()
 		cap.FeatherCtlEmit(featherCtx, MODE_PERCH_STR, *featherCtx.SessionIdentifier, true)
-		eUtils.LogSyncAndExit(featherCtx.Log, "Deployment encountered errors - exiting with code 0", 0)
+		if eUtils.IsWindows() || kernelopts.BuildOptions.IsKernel() {
+			featherCtx.Log.Println("Deployment encountered errors")
+			return
+		} else {
+			eUtils.LogSyncAndExit(featherCtx.Log, "Deployment encountered errors - exiting with code 0\n", 0)
+		}
 	}
 }
 
@@ -229,6 +322,9 @@ func deployCtlAcceptRemoteNoTimeout(featherCtx *cap.FeatherContext, x int, y str
 
 // deployCtl -- is the deployment controller or manager if you will.
 func deployCtlInterrupted(featherCtx *cap.FeatherContext) error {
+	if kernelopts.BuildOptions.IsKernel() {
+		featherCtx.CloseQUICConnections()
+	}
 	eUtils.LogSyncAndExit(featherCtx.Log, "Deployment controller interrupted - exiting with code -1", -1)
 	return nil
 }
@@ -240,10 +336,16 @@ func deployerAcceptRemoteNoTimeout(featherCtx *cap.FeatherContext, x int, y stri
 // deployer -- does the work of deploying..
 func deployerInterrupted(featherCtx *cap.FeatherContext) error {
 	cap.FeatherCtlEmit(featherCtx, MODE_PERCH_STR, *featherCtx.SessionIdentifier, true)
+	if kernelopts.BuildOptions.IsKernel() {
+		featherCtx.CloseQUICConnections()
+	}
 	return nil
 }
 
-var gTokenCache *cache.TokenCache
+var (
+	gTokenCache *cache.TokenCache
+	gCertCache  *cache.CertCache
+)
 
 // EnableDeployer initializes and starts running deployer for the provided deployment and environment.
 func EnableDeployer(driverConfigPtr *config.DriverConfig,
@@ -252,27 +354,33 @@ func EnableDeployer(driverConfigPtr *config.DriverConfig,
 	trcPath string,
 	useMemCache bool,
 	outputMemCache bool,
-	deployment string,
 	dronePtr *bool,
+	deploymentConfig *map[string]any,
+	tracelessPtr *bool,
 	projectService ...*string,
 ) {
-	trcshDriverConfig, err := TrcshInitConfig(driverConfigPtr,
+	trcshDriverConfig, err := TrcshInitConfig(
+		driverConfigPtr,
 		env,
 		region,
 		"",
 		useMemCache,
 		outputMemCache,
 		false, // isShell
+		deploymentConfig,
+		*tracelessPtr,
 	)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Initialization setup error: %s\n", err.Error())
 	}
-	if len(deployment) > 0 {
-		// Set the name of the plugin to deploy in "trcplugin"
-		// Used later by codedeploy
-		trcshDriverConfig.DriverConfig.DeploymentConfig = map[string]any{"trcplugin": deployment}
+	if trcshDriverConfig.DriverConfig.DeploymentConfig != nil {
+		// DeploymentConfig was copied from driverConfigPtr
 		trcshDriverConfig.DriverConfig.DeploymentCtlMessageChan = make(chan string, 20)
-		trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf("Starting deployer: %s\n", deployment)
+		if trcPlugin, ok := (*trcshDriverConfig.DriverConfig.DeploymentConfig)["trcplugin"]; ok {
+			if deployment, isString := trcPlugin.(string); isString {
+				trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf("Starting deployer: %s\n", deployment)
+			}
+		}
 	}
 
 	//
@@ -280,6 +388,12 @@ func EnableDeployer(driverConfigPtr *config.DriverConfig,
 	//
 	localHostAddr := ""
 	var sessionIDentifier string
+	var deployment string
+	if trcPlugin, ok := (*deploymentConfig)["trcplugin"]; ok {
+		if deploymentName, isString := trcPlugin.(string); isString {
+			deployment = deploymentName
+		}
+	}
 	if sessionID, ok := deployopts.BuildOptions.GetEncodedDeployerId(deployment, *gAgentConfig.Env); ok {
 		sessionIDentifier = sessionID
 	} else {
@@ -294,9 +408,12 @@ func EnableDeployer(driverConfigPtr *config.DriverConfig,
 			gAgentConfig.HandshakeCode,
 			&sessionIDentifier, /*Session identifier */
 			&env,
+			gAgentConfig.TLSConfig,
 			deployerAcceptRemoteNoTimeout,
 			deployerInterrupted)
 		trcshDriverConfig.FeatherCtx.Log = trcshDriverConfig.DriverConfig.CoreConfig.Log
+		// Use a 5s idle heartbeat interval for deployer perching to reduce cpu utilizating
+		trcshDriverConfig.FeatherCtx.MultiSecondInterruptTicker = time.NewTicker(5 * time.Second)
 		// featherCtx initialization is delayed for the self contained deployments (kubernetes, etc...)
 		atomic.StoreInt64(&trcshDriverConfig.FeatherCtx.RunState, cap.RUN_STARTED)
 
@@ -307,7 +424,7 @@ func EnableDeployer(driverConfigPtr *config.DriverConfig,
 		projServ = *projectService[0]
 	}
 
-	go ProcessDeploy(trcshDriverConfig.FeatherCtx, trcshDriverConfig, deployment, trcPath, projServ, dronePtr)
+	go ProcessDeploy(trcshDriverConfig.FeatherCtx, trcshDriverConfig, trcPath, projServ, dronePtr)
 }
 
 // This is a controller program that can act as any command line utility.
@@ -336,7 +453,9 @@ func CommonMain(envPtr *string, envCtxPtr *string,
 	}
 
 	if memonly.IsMemonly() {
-		memprotectopts.MemProtectInit(nil)
+		if err := memprotectopts.MemProtectInit(nil); err != nil {
+			return err
+		}
 	}
 	eUtils.InitHeadless(true)
 	var regionPtr, trcPathPtr, projectServicePtr *string
@@ -351,31 +470,37 @@ func CommonMain(envPtr *string, envCtxPtr *string,
 	trcPathPtr = flagset.String("c", "", "Optional script to execute.") // If this is blank -> use context otherwise override context.
 	projectServiceFlagPtr = flagset.String("projectService", "", "Service namespace to pull templates from if not present in LFS")
 	pluginNamePtr = flagset.String("pluginName", "", "Plugin name (optional for some operations)")
-	tracelessPtr := flagset.Bool("traceless", false, "Trace less")
+	tracelessPtr := flagset.Bool("traceless", false, "Trace less") // For running with staging env and dev behavior
 	droneFlagPtr = flagset.Bool("drone", false, "Run as drone.")
 	addrPtr := flagset.String("addr", "", "API endpoint for the vault")
 	isShellRunner := (configMap != nil)
+	isShell := false
 
 	// Initialize the token cache
 	gTokenCache = driverConfigPtr.CoreConfig.TokenCache
+	gCertCache = driverConfigPtr.CoreConfig.CertCache
 
 	if !eUtils.IsWindows() {
 		if os.Geteuid() == 0 {
 			fmt.Fprintln(os.Stderr, "Trcsh cannot be run as root.")
 			eUtils.LogSyncAndExit(driverConfigPtr.CoreConfig.Log, "ERROR: Trcsh cannot be run as root", -1)
 		} else {
-			if isShellRunner && (driverConfigPtr == nil || driverConfigPtr.CoreConfig == nil || !driverConfigPtr.CoreConfig.IsEditor) {
+			if (len(os.Args) > 1 && strings.HasSuffix(os.Args[1], ".trc")) && (driverConfigPtr == nil || driverConfigPtr.CoreConfig == nil || !driverConfigPtr.CoreConfig.IsEditor) {
+				isShell = true
 				util.CheckNotSudo()
 			}
 		}
 
 		if len(os.Args) > 1 {
-			if strings.Contains(os.Args[1], "trc") && !strings.Contains(os.Args[1], "-c") {
+			if strings.HasSuffix(os.Args[1], ".trc") && !strings.Contains(os.Args[1], "-c") {
 				// Running as shell.
 				os.Args[1] = "-c=" + os.Args[1]
 			}
 		}
 		signal.Notify(ic, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT, syscall.SIGHUP, syscall.SIGABRT)
+		if !kernelopts.BuildOptions.IsKernel() {
+			SetParentDeathSignal()
+		}
 	} else {
 		dronePtr = new(bool)
 		*dronePtr = true
@@ -388,8 +513,24 @@ func CommonMain(envPtr *string, envCtxPtr *string,
 		interruptChan <- x
 	}()
 
+	if kernelopts.BuildOptions.IsKernelZ() {
+		kernelzSignals := make(chan os.Signal, 1)
+		signal.Notify(kernelzSignals, syscall.SIGTERM)
+		go func() {
+			<-kernelzSignals
+			eUtils.LogSyncAndExit(driverConfigPtr.CoreConfig.Log, "Interrupted", 128)
+		}()
+	}
+
 	flagset.Parse(argLines[1:])
-	driverConfigPtr.CoreConfig.TokenCache.SetVaultAddress(addrPtr)
+	if eUtils.HasInvalidAddrFlag(flagset) {
+		return nil
+	}
+	if eUtils.RefLength(addrPtr) > 0 {
+		if err := driverConfigPtr.CoreConfig.TokenCache.SetVaultAddress(addrPtr); err != nil {
+			return err
+		}
+	}
 
 	if kernelopts.BuildOptions.IsKernel() && !driverConfigPtr.CoreConfig.IsEditor {
 		dronePtr = new(bool)
@@ -401,25 +542,36 @@ func CommonMain(envPtr *string, envCtxPtr *string,
 	}
 	projectServicePtr = projectServiceFlagPtr
 
-	if !*dronePtr && !isShellRunner {
+	if isShell && !*dronePtr && (projectServicePtr == nil || len(*projectServicePtr) == 0) {
+		eUtils.LogSyncAndExit(nil, "Script exiting, projectService flag is required", -1)
+	}
+
+	if isShell || (!*dronePtr && !isShellRunner) {
 		if driverConfigPtr.CoreConfig.TokenCache.GetRole("hivekernel") == nil {
 			deployRole := os.Getenv("DEPLOY_ROLE")
 			deploySecret := os.Getenv("DEPLOY_SECRET")
 			if len(deployRole) > 0 && len(deploySecret) > 0 {
 				azureDeployRole := []string{deployRole, deploySecret}
-				driverConfigPtr.CoreConfig.TokenCache.AddRole("hivekernel", &azureDeployRole)
-				driverConfigPtr.CoreConfig.TokenCache.AddRole("deployauth", &azureDeployRole)
+				if err := driverConfigPtr.CoreConfig.TokenCache.AddRole("hivekernel", &azureDeployRole); err != nil {
+					return err
+				}
+				if err := driverConfigPtr.CoreConfig.TokenCache.AddRole("deployauth", &azureDeployRole); err != nil {
+					return err
+				}
 			}
 		}
 
 		pathParam := os.Getenv("PATH_PARAM")
-		trcshDriverConfig, err := TrcshInitConfig(driverConfigPtr,
+		trcshDriverConfig, err := TrcshInitConfig(
+			driverConfigPtr,
 			*envPtr,
 			*regionPtr,
 			pathParam,
 			true, // useMemCache
 			true, // outputMemCache
 			true, // isShell
+			nil,  // DeploymentConfig
+			*tracelessPtr,
 		)
 		if err != nil {
 			eUtils.LogSyncAndExit(driverConfigPtr.CoreConfig.Log, fmt.Sprintf("ERROR: trcsh config setup failure: %s", err.Error()), 124)
@@ -430,9 +582,15 @@ func CommonMain(envPtr *string, envCtxPtr *string,
 			prod.SetProd(false)
 		}
 		trcshDriverConfig.PluginName = *pluginNamePtr
+		if len(*projectServicePtr) > 0 {
+			psParts := strings.SplitN(strings.ReplaceAll(*projectServicePtr, "\\", "/"), "/", 2)
+			if len(psParts) == 2 && psParts[1] != "" {
+				trcshDriverConfig.DriverConfig.KeystoreService = psParts[1]
+			}
+		}
 
 		// Open deploy script and parse it.
-		ProcessDeploy(nil, trcshDriverConfig, "", *trcPathPtr, *projectServicePtr, dronePtr)
+		ProcessDeploy(nil, trcshDriverConfig, *trcPathPtr, *projectServicePtr, dronePtr)
 	} else {
 		if driverConfigPtr != nil && driverConfigPtr.CoreConfig.Log == nil {
 			logger, err := CreateLogFile()
@@ -443,7 +601,7 @@ func CommonMain(envPtr *string, envCtxPtr *string,
 		}
 
 		if kernelopts.BuildOptions.IsKernel() {
-			go deployutil.KernelShutdownWatcher(driverConfigPtr.CoreConfig.Log)
+			go deployutil.KernelShutdownWatcher(driverConfigPtr, func() *hive.PluginHandler { return kernelPluginHandler })
 		}
 		var agentEnv string
 		var deploymentsShard string
@@ -454,7 +612,17 @@ func CommonMain(envPtr *string, envCtxPtr *string,
 			// load via new properties and get config values
 			if configMap == nil || len(*configMap) == 0 {
 				configMap = &map[string]any{}
-				data, err := os.ReadFile("config.yml")
+				var data []byte
+				var err error
+				if kernelopts.BuildOptions.IsKernelZ() {
+					homeDir, homeErr := os.UserHomeDir()
+					if homeErr != nil {
+						eUtils.LogSyncAndExit(driverConfigPtr.CoreConfig.Log, fmt.Sprintf("Error getting home directory: %s", homeErr.Error()), -1)
+					}
+					data, err = os.ReadFile(homeDir + "/.trcshrc")
+				} else {
+					data, err = os.ReadFile("config.yml")
+				}
 				if err != nil {
 					eUtils.LogSyncAndExit(driverConfigPtr.CoreConfig.Log, fmt.Sprintf("Error reading YAML file: %s", err.Error()), -1)
 				}
@@ -472,12 +640,18 @@ func CommonMain(envPtr *string, envCtxPtr *string,
 				}
 				if len(appSec[0]) > 0 && len(appSec[1]) > 0 {
 					azureDeployRole := []string{appSec[0], appSec[1]}
-					driverConfigPtr.CoreConfig.TokenCache.AddRole("hivekernel", &azureDeployRole)
+					if err := driverConfigPtr.CoreConfig.TokenCache.AddRole("hivekernel", &azureDeployRole); err != nil {
+						return err
+					}
 				}
 			} else {
-				useRole = false
-				if !isShellRunner {
-					driverConfigPtr.CoreConfig.Log.Println("Error reading config value")
+				// For KernelZ, we still need to call AutoAuth (it will perform OAuth to obtain credentials)
+				// For other kernels, agent_role is required
+				if !kernelopts.BuildOptions.IsKernelZ() {
+					useRole = false
+					if !isShellRunner {
+						driverConfigPtr.CoreConfig.Log.Println("Error reading config value")
+					}
 				}
 			}
 			if region, ok := (*configMap)["region"].(string); ok {
@@ -485,7 +659,9 @@ func CommonMain(envPtr *string, envCtxPtr *string,
 				regionPtr = &region
 			}
 			if addr, ok := (*configMap)["vault_addr"].(string); ok {
-				driverConfigPtr.CoreConfig.TokenCache.SetVaultAddress(&addr)
+				if err := driverConfigPtr.CoreConfig.TokenCache.SetVaultAddress(&addr); err != nil {
+					return err
+				}
 			} else {
 				driverConfigPtr.CoreConfig.Log.Println("Error reading config value")
 			}
@@ -517,7 +693,9 @@ func CommonMain(envPtr *string, envCtxPtr *string,
 						}
 						if len(appSec[0]) > 0 && len(appSec[1]) > 0 {
 							azureDeployRole := []string{appSec[0], appSec[1]}
-							driverConfigPtr.CoreConfig.TokenCache.AddRole("hivekernel", &azureDeployRole)
+							if err := driverConfigPtr.CoreConfig.TokenCache.AddRole("hivekernel", &azureDeployRole); err != nil {
+								return err
+							}
 						}
 					}
 				} else {
@@ -527,7 +705,9 @@ func CommonMain(envPtr *string, envCtxPtr *string,
 					}
 					if len(appSec[0]) > 0 && len(appSec[1]) > 0 {
 						azureDeployRole := []string{appSec[0], appSec[1]}
-						driverConfigPtr.CoreConfig.TokenCache.AddRole("hivekernel", &azureDeployRole)
+						if err := driverConfigPtr.CoreConfig.TokenCache.AddRole("hivekernel", &azureDeployRole); err != nil {
+							return err
+						}
 					}
 				}
 
@@ -544,33 +724,43 @@ func CommonMain(envPtr *string, envCtxPtr *string,
 					}
 					if len(appSec[0]) > 0 && len(appSec[1]) > 0 {
 						azureDeployRole := []string{appSec[0], appSec[1]}
-						driverConfigPtr.CoreConfig.TokenCache.AddRole("hivekernel", &azureDeployRole)
+						if err := driverConfigPtr.CoreConfig.TokenCache.AddRole("hivekernel", &azureDeployRole); err != nil {
+							return err
+						}
 					}
 				}
 			}
 			agentEnv = os.Getenv("AGENT_ENV")
 			if len(os.Getenv("VAULT_ADDR")) > 0 {
 				vaultAddr := os.Getenv("VAULT_ADDR")
-				driverConfigPtr.CoreConfig.TokenCache.SetVaultAddress(&vaultAddr)
-			}
-
-			// Replace dev-1 with DEPLOYMENTS-1
-			deploymentsKey := "DEPLOYMENTS"
-			subDeploymentIndex := strings.Index(*envPtr, "-")
-			if subDeploymentIndex != -1 {
-				deploymentsKey += (*envPtr)[subDeploymentIndex:]
-			}
-			deploymentsShard = os.Getenv(deploymentsKey)
-
-			if len(deploymentsShard) == 0 {
-				deploymentsShard = os.Getenv(strings.Replace(deploymentsKey, "-", "_", 1))
-				if len(deploymentsShard) == 0 {
-					eUtils.LogSyncAndExit(driverConfigPtr.CoreConfig.Log, fmt.Sprintf("drone trcsh requires a %s\n", deploymentsKey), -1)
+				if err := driverConfigPtr.CoreConfig.TokenCache.SetVaultAddress(&vaultAddr); err != nil {
+					return err
 				}
+			}
+
+			if coreopts.BuildOptions == nil ||
+				coreopts.BuildOptions.GetDefaultDeployments == nil ||
+				len(coreopts.BuildOptions.GetDefaultDeployments()) == 0 {
+				// Replace dev-1 with DEPLOYMENTS-1
+				deploymentsKey := "DEPLOYMENTS"
+				subDeploymentIndex := strings.Index(*envPtr, "-")
+				if subDeploymentIndex != -1 {
+					deploymentsKey += (*envPtr)[subDeploymentIndex:]
+				}
+				deploymentsShard = os.Getenv(deploymentsKey)
+
+				if len(deploymentsShard) == 0 {
+					deploymentsShard = os.Getenv(strings.Replace(deploymentsKey, "-", "_", 1))
+					if len(deploymentsShard) == 0 {
+						eUtils.LogSyncAndExit(driverConfigPtr.CoreConfig.Log, fmt.Sprintf("drone trcsh requires a %s\n", deploymentsKey), -1)
+					}
+				}
+			} else {
+				deploymentsShard = coreopts.BuildOptions.GetDefaultDeployments()
 			}
 		}
 
-		if !useRole && !eUtils.IsWindows() && kernelopts.BuildOptions.IsKernel() && !isShellRunner && !driverConfigPtr.CoreConfig.IsEditor {
+		if !useRole && !eUtils.IsWindows() && kernelopts.BuildOptions.IsKernel() && !kernelopts.BuildOptions.IsKernelZ() && !isShellRunner && !driverConfigPtr.CoreConfig.IsEditor {
 			eUtils.LogSyncAndExit(driverConfigPtr.CoreConfig.Log, "drone trcsh requires AGENT_ROLE", -1)
 		}
 
@@ -582,7 +772,7 @@ func CommonMain(envPtr *string, envCtxPtr *string,
 			agentEnv = *envPtr
 		}
 
-		if strings.HasPrefix(agentEnv, "staging") || strings.HasPrefix(agentEnv, "prod") {
+		if !*tracelessPtr && (strings.HasPrefix(agentEnv, "staging") || strings.HasPrefix(agentEnv, "prod")) {
 			prod.SetProd(true)
 		}
 
@@ -622,15 +812,16 @@ func CommonMain(envPtr *string, envCtxPtr *string,
 			if matches, _ := regexp.MatchString("\\-\\d+$", hostname); matches {
 				driverConfigPtr.CoreConfig.Log.Println("Stateful set enabled")
 
-				// <pod>-<pool>
-				hostParts := strings.Split(hostname, "-")
+				// Keep the complete StatefulSet name in the kernel ID. Splitting on
+				// the first hyphen loses identity when the set name itself has hyphens.
+				ordinalSeparator := strings.LastIndex(hostname, "-")
 				var err error
-				id, err = strconv.Atoi(hostParts[1])
+				id, err = strconv.Atoi(hostname[ordinalSeparator+1:])
 				if err != nil {
 					id = 0
 				}
 				kernelID = id
-				kernelName = hostParts[0]
+				kernelName = hostname[:ordinalSeparator]
 				driverConfigPtr.CoreConfig.Log.Printf("Starting Stateful trcshk with set entry id: %d\n", id)
 			} else {
 				driverConfigPtr.CoreConfig.Log.Printf("Unable to match: %s\n", hostname)
@@ -651,25 +842,34 @@ func CommonMain(envPtr *string, envCtxPtr *string,
 		}
 
 		shutdown := make(chan bool)
-
 		if !isShellRunner && !kernelopts.BuildOptions.IsKernel() {
 			fmt.Fprintf(os.Stderr, "drone trcsh beginning new agent configuration sequence.\n")
 			driverConfigPtr.CoreConfig.Log.Printf("drone trcsh beginning new agent configuration sequence.\n")
 		} else {
 			gTokenCache = driverConfigPtr.CoreConfig.TokenCache
+			gCertCache = driverConfigPtr.CoreConfig.CertCache
 		}
 		// Preload agent synchronization configs...
-		trcshDriverConfig, err := TrcshInitConfig(driverConfigPtr,
+		trcshDriverConfig, err := TrcshInitConfig(
+			driverConfigPtr,
 			agentEnv,
 			*regionPtr,
 			"",
 			true,                               // useMemCache
 			kernelopts.BuildOptions.IsKernel(), // outputMemCache
 			false,                              // isShell
+			nil,
+			*tracelessPtr,
 			driverConfigPtr.CoreConfig.Log,
 		)
 		if err != nil {
 			eUtils.LogSyncAndExit(driverConfigPtr.CoreConfig.Log, fmt.Sprintf("drone trcsh agent bootstrap init config failure: %s\n", err.Error()), 124)
+		}
+		if eUtils.IsWindows() && len(*projectServicePtr) > 0 {
+			psParts := strings.SplitN(strings.ReplaceAll(*projectServicePtr, "\\", "/"), "/", 2)
+			if len(psParts) == 2 && psParts[1] != "" {
+				trcshDriverConfig.DriverConfig.KeystoreService = psParts[1]
+			}
 		}
 
 		if useRole {
@@ -692,7 +892,7 @@ func CommonMain(envPtr *string, envCtxPtr *string,
 
 		var errAgentLoad error
 		gAgentConfig, gTrcshConfig, errAgentLoad = capauth.NewAgentConfig(
-			trcshDriverConfig.DriverConfig.CoreConfig.TokenCache,
+			trcshDriverConfig.DriverConfig,
 			fmt.Sprintf("trcsh_agent_%s", trcshDriverConfig.DriverConfig.CoreConfig.EnvBasis),
 			agentEnv,
 			deployCtlAcceptRemoteNoTimeout,
@@ -700,7 +900,8 @@ func CommonMain(envPtr *string, envCtxPtr *string,
 			true,
 			isShellRunner,
 			driverConfigPtr.CoreConfig.Log,
-			dronePtr)
+			dronePtr,
+		)
 		if errAgentLoad != nil {
 			// check os.env for another token
 			eUtils.LogSyncAndExit(driverConfigPtr.CoreConfig.Log, fmt.Sprintf("drone trcsh agent bootstrap agent config failure: %s\n", errAgentLoad.Error()), 124)
@@ -721,8 +922,15 @@ func CommonMain(envPtr *string, envCtxPtr *string,
 				eUtils.LogSyncAndExit(driverConfigPtr.CoreConfig.Log, fmt.Sprintf("trcsh agent bootstrap agent auth failure: %s\n", autoErr.Error()), 124)
 			}
 		}
+		if kernelopts.BuildOptions.IsKernel() && gAgentConfig.FeatherContext != nil {
+			if _, featherErr := cap.FeatherCtlEmit(gAgentConfig.FeatherContext, string(cap.MODE_GLIDE), *gAgentConfig.FeatherContext.SessionIdentifier, true); featherErr != nil {
+				trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf("Kernel bootstrap feather glide ignored: %v\n", featherErr)
+			}
+			gAgentConfig.FeatherContext.CloseQUICConnections()
+		}
 
 		gTokenCache = trcshDriverConfig.DriverConfig.CoreConfig.TokenCache
+		gCertCache = trcshDriverConfig.DriverConfig.CoreConfig.CertCache
 
 		if eUtils.IsWindows() {
 			if !fromWinCred {
@@ -784,7 +992,11 @@ func CommonMain(envPtr *string, envCtxPtr *string,
 		if eUtils.IsWindows() {
 			pluginConfig["plugin"] = "trcsh.exe"
 		} else if kernelopts.BuildOptions.IsKernel() && !isShellRunner {
-			pluginConfig["plugin"] = "trcshk"
+			if kernelopts.BuildOptions.IsKernelZ() {
+				pluginConfig["plugin"] = "trcshz"
+			} else {
+				pluginConfig["plugin"] = "trcshk"
+			}
 		} else {
 			if isShellRunner {
 				pluginConfig["plugin"] = (*configMap)["plugin_name"]
@@ -808,7 +1020,7 @@ func CommonMain(envPtr *string, envCtxPtr *string,
 			eUtils.LogSyncAndExit(driverConfigPtr.CoreConfig.Log, fmt.Sprintf("Error obtaining authorization components: %s\n", err.Error()), 124)
 		}
 
-		if kernelopts.BuildOptions.IsKernel() && kernelPluginHandler == nil {
+		if kernelPluginHandler == nil && !isShellRunner {
 			kernelPluginHandler = hive.InitKernel(fmt.Sprintf("%s-%d", kernelName, kernelID))
 			kernelPluginHandler.ConfigContext.Log = driverConfigPtr.CoreConfig.Log
 			go kernelPluginHandler.DynamicReloader(trcshDriverConfig.DriverConfig)
@@ -824,32 +1036,94 @@ func CommonMain(envPtr *string, envCtxPtr *string,
 			deploymentShardsSet[str] = struct{}{}
 		}
 
-		serviceDeployments, err := deployutil.GetDeployers(kernelPluginHandler, trcshDriverConfig, deploymentShardsSet, dronePtr, &isShellRunner)
+		deployablePlugins, err := deployutil.GetDeployers(kernelPluginHandler, trcshDriverConfig, deploymentShardsSet, dronePtr, &isShellRunner)
 		if err != nil {
 			eUtils.LogSyncAndExit(driverConfigPtr.CoreConfig.Log, fmt.Sprintf("drone trcsh agent bootstrap get deployers failure: %s\n", err.Error()), 124)
 		}
-		deployments := []string{}
+		pluginDeployments := []*map[string]interface{}{}
 
 		if eUtils.IsWindows() || kernelopts.BuildOptions.IsKernel() {
-			for _, serviceDeployment := range serviceDeployments {
-				if _, ok := deploymentShardsSet[serviceDeployment]; ok {
-					deployments = append(deployments, serviceDeployment)
-					if kernelPluginHandler != nil {
-						kernelPluginHandler.AddKernelPlugin(serviceDeployment, trcshDriverConfig.DriverConfig)
+			trcshDeployed := false
+			for _, deployablePluginConfig := range deployablePlugins {
+				if deployablePluginConfig != nil {
+					// Extract deployment name from the config map
+					if trcPlugin, ok := (*deployablePluginConfig)["trcplugin"]; ok {
+						if deploymentName, isString := trcPlugin.(string); isString {
+							if _, ok := deploymentShardsSet[deploymentName]; ok {
+								pluginDeployments = append(pluginDeployments, deployablePluginConfig)
+								if kernelPluginHandler != nil {
+									kernelPluginHandler.AddKernelPlugin(deploymentName, trcshDriverConfig.DriverConfig, deployablePluginConfig)
+									// Track if trcsh plugin is being deployed
+									if deploymentName == "trcsh" {
+										trcshDeployed = true
+									}
+								}
+							}
+						}
 					}
 				}
 			}
+
+			// Register trcshcmd plugin if trcsh is deployed and not in Kubernetes
+			if trcshDeployed && !hive.IsRunningInKubernetes() && kernelPluginHandler != nil {
+				trcshDriverConfig.DriverConfig.CoreConfig.Log.Println("Registering trcshcmd kernel plugin for shell command execution")
+
+				// Create a deployment config for trcshcmd with template path
+				trcshcmdConfig := map[string]interface{}{
+					"trcplugin":         "trcshcmd",
+					"trctype":           "kernelplugin",
+					"trcprojectservice": "Hive/PluginCmdTrcsh",
+					"trcdeployroot":     "/usr/local/trcshk",
+					"trcbootstrap":      "/deploy/deploy.trc",
+				}
+				kernelPluginHandler.AddKernelPlugin("trcshcmd", trcshDriverConfig.DriverConfig, &trcshcmdConfig)
+
+				// Register callbacks for trcshcmd so CallPluginInit/CallPluginStart work
+				hive.RegisterPluginCallbacks("trcshcmd", trcshcmdhcore.Init, trcshcmdhcore.Start)
+
+				// Prepend trcshcmd to pluginDeployments so it starts before trcsh
+				pluginDeployments = append([]*map[string]interface{}{&trcshcmdConfig}, pluginDeployments...)
+			}
+
 			if kernelPluginHandler != nil {
 				kernelPluginHandler.InitPluginStatus(trcshDriverConfig.DriverConfig)
 			}
 		}
 
+		// Build deployment names list for legacy compatibility
+		deployments := []string{}
+		for _, pluginConfig := range pluginDeployments {
+			if trcPlugin, ok := (*pluginConfig)["trcplugin"]; ok {
+				if deploymentName, isString := trcPlugin.(string); isString {
+					deployments = append(deployments, deploymentName)
+				}
+			}
+		}
+
 		deploymentsCDL := strings.Join(deployments, ",")
 		gAgentConfig.Deployments = &deploymentsCDL
+		for _, pluginConfig := range pluginDeployments {
+			if pluginConfig != nil {
+				(*pluginConfig)["deployments"] = deploymentsCDL
+				if configMap != nil {
+					if rawTrcdbMode, ok := (*configMap)["raw_trcdb_mode"]; ok {
+						(*pluginConfig)["raw_trcdb_mode"] = rawTrcdbMode
+					}
+					if trcdbMode, ok := (*configMap)["trcdb_mode"]; ok {
+						(*pluginConfig)["trcdb_mode"] = trcdbMode
+					}
+				}
+				if trcPlugin, ok := (*pluginConfig)["trcplugin"].(string); ok && trcPlugin == "trcshtalk" {
+					if trcshtalkMode, ok := (*configMap)["trcshtalk_mode"].(string); ok && trcshtalkMode != "" {
+						(*pluginConfig)["trcshtalk_mode"] = trcshtalkMode
+					}
+				}
+			}
+		}
 
 		deployopts.BuildOptions.InitSupportedDeployers(deployments)
 
-		if len(deployments) == 0 {
+		if len(pluginDeployments) == 0 {
 			fmt.Fprintln(os.Stderr, "No valid deployments for trcshell, entering hibernate mode.")
 			trcshDriverConfig.DriverConfig.CoreConfig.Log.Println("No valid deployments for trcshell, entering hibernate mode.")
 			hibernate := make(chan bool)
@@ -862,42 +1136,74 @@ func CommonMain(envPtr *string, envCtxPtr *string,
 			}(kernelPluginHandler, trcshDriverConfig.DriverConfig)
 		}
 
-		// Prioritize healthcheck deployment - start it first
-		healthcheckIdx := -1
-		for i, deployment := range deployments {
-			if deployment == "healthcheck" {
-				healthcheckIdx = i
-				EnableDeployer(driverConfigPtr,
-					*gAgentConfig.Env,
-					*regionPtr,
-					deployment,
-					*trcPathPtr,
-					true,
-					kernelopts.BuildOptions.IsKernel(),
-					deployment,
-					dronePtr,
-					projectServicePtr)
-				driverConfigPtr.CoreConfig.Log.Println("Healthcheck deployer started, waiting 5 seconds before starting other deployers...")
-				for {
-					if kernelPluginHandler != nil && kernelPluginHandler.Services != nil {
-						if healthcheckService, ok := (*kernelPluginHandler.Services)["healthcheck"]; ok {
-							if healthcheckService.State == 1 {
-								break
+		// Prioritize only the plugins needed for shell availability on the critical path.
+		priorityPlugins := []string{"trcshcmd", "healthcheck"}
+		priorityIndices := []int{}
+		for i, deploymentConfig := range pluginDeployments {
+			if trcPlugin, ok := (*deploymentConfig)["trcplugin"]; ok {
+				if deploymentName, isString := trcPlugin.(string); isString {
+					for _, priorityName := range priorityPlugins {
+						if deploymentName == priorityName {
+							priorityIndices = append(priorityIndices, i)
+							EnableDeployer(driverConfigPtr,
+								*gAgentConfig.Env,
+								*regionPtr,
+								"",
+								*trcPathPtr,
+								true,
+								kernelopts.BuildOptions.IsKernel(),
+								dronePtr,
+								deploymentConfig,
+								tracelessPtr,
+								projectServicePtr)
+							driverConfigPtr.CoreConfig.Log.Printf("%s deployer started, waiting for it to be ready...\n", deploymentName)
+							for {
+								if kernelPluginHandler != nil && kernelPluginHandler.Services != nil {
+									if service, ok := (*kernelPluginHandler.Services)[deploymentName]; ok {
+										if service.State == 1 {
+											break
+										}
+									}
+								}
+								time.Sleep(1 * time.Second)
 							}
+							break
 						}
 					}
-					time.Sleep(1 * time.Second)
 				}
-				break
 			}
 		}
 
-		// Remove healthcheck from deployments list if it was found
-		if healthcheckIdx >= 0 {
-			deployments = append(deployments[:healthcheckIdx], deployments[healthcheckIdx+1:]...)
+		// Remove priority plugins from pluginDeployments list
+		sort.Sort(sort.Reverse(sort.IntSlice(priorityIndices)))
+		for _, idx := range priorityIndices {
+			pluginDeployments = append(pluginDeployments[:idx], pluginDeployments[idx+1:]...)
 		}
 
-		for _, deployment := range deployments {
+		for _, deploymentConfig := range pluginDeployments {
+			deploymentName := ""
+			if trcPlugin, ok := (*deploymentConfig)["trcplugin"]; ok {
+				if pluginName, isString := trcPlugin.(string); isString {
+					deploymentName = pluginName
+				}
+			}
+
+			if kernelopts.BuildOptions.IsKernel() && deploymentName == "rosea" {
+				driverConfigPtr.CoreConfig.Log.Println("Starting rosea deployer in background")
+				go EnableDeployer(driverConfigPtr,
+					*gAgentConfig.Env,
+					*regionPtr,
+					"",
+					*trcPathPtr,
+					true,
+					!isShellRunner,
+					dronePtr,
+					deploymentConfig,
+					tracelessPtr,
+					projectServicePtr)
+				continue
+			}
+
 			if kernelopts.BuildOptions.IsKernel() {
 				go func(dcPtr *config.DriverConfig,
 					env string,
@@ -905,19 +1211,36 @@ func CommonMain(envPtr *string, envCtxPtr *string,
 					trcPath string,
 					outputMemCache bool,
 					dronePtr *bool,
+					trcLessPtr *bool,
 					projectService *string,
+					allPluginDeployments []*map[string]interface{},
 				) {
 					for {
 						deploy := <-*kernelPluginHandler.KernelCtx.DeployRestartChan
 						dcPtr.CoreConfig.Log.Printf("Restarting deploy for %s.\n", deploy)
-						go EnableDeployer(dcPtr,
-							env,
-							region,
-							deploy,
-							trcPath,
-							true, // useMemCache
-							outputMemCache,
-							deploy, dronePtr, projectService)
+						// Find the deployment config for this deploy name
+						var deployConfig *map[string]interface{}
+						for _, pc := range allPluginDeployments {
+							if trcPlugin, ok := (*pc)["trcplugin"]; ok {
+								if deploymentName, isString := trcPlugin.(string); isString && deploymentName == deploy {
+									deployConfig = pc
+									break
+								}
+							}
+						}
+						if deployConfig != nil {
+							go EnableDeployer(dcPtr,
+								env,
+								region,
+								"",
+								trcPath,
+								true, // useMemCache
+								outputMemCache,
+								dronePtr,
+								deployConfig,
+								trcLessPtr,
+								projectService)
+						}
 					}
 				}(driverConfigPtr,
 					*gAgentConfig.Env,
@@ -925,17 +1248,20 @@ func CommonMain(envPtr *string, envCtxPtr *string,
 					*trcPathPtr,
 					kernelopts.BuildOptions.IsKernel(), // outputMemCache
 					dronePtr,
-					projectServicePtr)
+					tracelessPtr,
+					projectServicePtr,
+					pluginDeployments)
 			}
 			EnableDeployer(driverConfigPtr,
 				*gAgentConfig.Env,
 				*regionPtr,
-				deployment,
+				"",
 				*trcPathPtr,
-				true,                               // useMemCache
-				kernelopts.BuildOptions.IsKernel(), // outputMemCache
-				deployment,
+				true,           // useMemCache
+				!isShellRunner, // outputMemCache
 				dronePtr,
+				deploymentConfig,
+				tracelessPtr,
 				projectServicePtr)
 		}
 
@@ -945,13 +1271,13 @@ func CommonMain(envPtr *string, envCtxPtr *string,
 }
 
 var (
-	interruptChan                  chan os.Signal = make(chan os.Signal, 5)
-	twoHundredMilliInterruptTicker *time.Ticker   = time.NewTicker(200 * time.Millisecond)
-	secondInterruptTicker          *time.Ticker   = time.NewTicker(time.Second)
-	multiSecondInterruptTicker     *time.Ticker   = time.NewTicker(time.Second * 3)
-	fiveSecondInterruptTicker      *time.Ticker   = time.NewTicker(time.Second * 5)
-	fifteenSecondInterruptTicker   *time.Ticker   = time.NewTicker(time.Second * 5)
-	thirtySecondInterruptTicker    *time.Ticker   = time.NewTicker(time.Second * 5)
+	interruptChan chan os.Signal = make(chan os.Signal, 5)
+	//	twoHundredMilliInterruptTicker *time.Ticker   = time.NewTicker(200 * time.Millisecond)
+	//	secondInterruptTicker          *time.Ticker   = time.NewTicker(time.Second)
+	multiSecondInterruptTicker *time.Ticker = time.NewTicker(time.Second * 3)
+	//	fiveSecondInterruptTicker      *time.Ticker   = time.NewTicker(time.Second * 5)
+	fifteenSecondInterruptTicker *time.Ticker = time.NewTicker(time.Second * 5)
+	thirtySecondInterruptTicker  *time.Ticker = time.NewTicker(time.Second * 5)
 )
 
 func acceptInterruptFun(featherCtx *cap.FeatherContext, tickerContinue *time.Ticker, tickerBreak *time.Ticker, tickerInterrupt *time.Ticker) (bool, error) {
@@ -981,12 +1307,10 @@ func acceptInterruptFun(featherCtx *cap.FeatherContext, tickerContinue *time.Tic
 func acceptInterruptNoTimeoutFun(featherCtx *cap.FeatherContext, tickerContinue *time.Ticker) (bool, error) {
 	result := false
 	var resultError error = nil
-	select {
-	case <-tickerContinue.C:
-		// don't break... continue...
-		result = false
-		resultError = nil
-	}
+	<-tickerContinue.C
+	// don't break... continue...
+	result = false
+	resultError = nil
 	if len(featherCtx.InterruptChan) > 0 {
 		cap.FeatherCtlEmit(featherCtx, MODE_PERCH_STR, *featherCtx.SessionIdentifier, true)
 		eUtils.LogSyncAndExit(featherCtx.Log, "Accept Interrupted No timeout", 128)
@@ -994,18 +1318,16 @@ func acceptInterruptNoTimeoutFun(featherCtx *cap.FeatherContext, tickerContinue 
 	return result, resultError
 }
 
-func interruptFun(featherCtx *cap.FeatherContext, tickerInterrupt *time.Ticker) {
-	select {
-	case <-tickerInterrupt.C:
-		if len(featherCtx.InterruptChan) > 0 {
-			cap.FeatherCtlEmit(featherCtx, MODE_PERCH_STR, *featherCtx.SessionIdentifier, true)
-			eUtils.LogSyncAndExit(featherCtx.Log, "Interrupt Interrupted", 128)
-		}
-	}
-}
+// func interruptFun(featherCtx *cap.FeatherContext, tickerInterrupt *time.Ticker) {
+// 	<-tickerInterrupt.C
+// 	if len(featherCtx.InterruptChan) > 0 {
+// 		cap.FeatherCtlEmit(featherCtx, MODE_PERCH_STR, *featherCtx.SessionIdentifier, true)
+// 		eUtils.LogSyncAndExit(featherCtx.Log, "Interrupt Interrupted", 128)
+// 	}
+// }
 
 // acceptRemote - hook for instrumenting
-func acceptRemote(featherCtx *cap.FeatherContext, mode int, remote string) (bool, error) {
+func acceptRemote(featherCtx *cap.FeatherContext, mode int, _ string) (bool, error) {
 	if mode == cap.FEATHER_CTL {
 		return acceptInterruptFun(featherCtx, multiSecondInterruptTicker, fifteenSecondInterruptTicker, thirtySecondInterruptTicker)
 	}
@@ -1028,6 +1350,12 @@ func featherCtlCb(featherCtx *cap.FeatherContext, agentName string) error {
 		featherCtx.SessionIdentifier = &sessionIDentifier
 		featherCtx.Log.Printf("Starting deploy ctl session: %s\n", sessionIDentifier)
 		captiplib.FeatherCtl(featherCtx, deployerCtlEmote)
+		if kernelopts.BuildOptions.IsKernel() {
+			if _, featherErr := cap.FeatherCtlEmit(featherCtx, string([]byte{cap.MODE_GLIDE, '_'})+cap.CTL_COMPLETE, *featherCtx.SessionIdentifier, true); featherErr != nil {
+				featherCtx.Log.Printf("Failed to close deploy ctl session: %s\n", featherErr.Error())
+			}
+			featherCtx.CloseQUICConnections()
+		}
 	} else {
 		eUtils.LogSyncAndExit(featherCtx.Log, fmt.Sprintf("Unsupported agent: %s\n", agentName), 123)
 	}
@@ -1039,7 +1367,7 @@ func roleBasedRunner(
 	region string,
 	trcshDriverConfig *capauth.TrcshDriverConfig,
 	control string,
-	argsOrig []string,
+	_ []string,
 	deployArgLines []string,
 	configCount *int,
 ) error {
@@ -1054,10 +1382,13 @@ func roleBasedRunner(
 	trcshDriverConfig.DriverConfig.IsShellSubProcess = true
 	trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf("Role runner init: %s\n", control)
 
-	if trcDeployRoot, ok := trcshDriverConfig.DriverConfig.DeploymentConfig["trcdeployroot"]; ok {
-		trcshDriverConfig.DriverConfig.StartDir = []string{fmt.Sprintf("%s/trc_templates", trcDeployRoot.(string))}
-		trcshDriverConfig.DriverConfig.EndDir = trcDeployRoot.(string)
-	} else {
+	if trcshDriverConfig.DriverConfig.DeploymentConfig != nil {
+		if trcDeployRoot, ok := (*trcshDriverConfig.DriverConfig.DeploymentConfig)["trcdeployroot"]; ok {
+			trcshDriverConfig.DriverConfig.StartDir = []string{fmt.Sprintf("%s/trc_templates", trcDeployRoot.(string))}
+			trcshDriverConfig.DriverConfig.EndDir = trcDeployRoot.(string)
+		}
+	}
+	if trcshDriverConfig.DriverConfig.DeploymentConfig == nil || len(*trcshDriverConfig.DriverConfig.DeploymentConfig) == 0 {
 		trcshDriverConfig.DriverConfig.StartDir = []string{"trc_templates"}
 		trcshDriverConfig.DriverConfig.EndDir = "."
 	}
@@ -1075,7 +1406,7 @@ func roleBasedRunner(
 		} else {
 			tokenName = "config_token_pluginany"
 		}
-		if kernelopts.BuildOptions.IsKernel() {
+		if kernelPluginHandler != nil {
 			err = trcplgtoolbase.CommonMain(&envDefaultPtr, &gTrcshConfig.EnvContext, &tokenName, &region, nil, deployArgLines, trcshDriverConfig, kernelPluginHandler)
 		} else {
 			err = trcplgtoolbase.CommonMain(&envDefaultPtr, &gTrcshConfig.EnvContext, &tokenName, &region, nil, deployArgLines, trcshDriverConfig)
@@ -1094,10 +1425,26 @@ func roleBasedRunner(
 			envDefaultPtr = trcshDriverConfig.DriverConfig.CoreConfig.Env
 			tokenName = "config_token_" + eUtils.GetEnvBasis(trcshDriverConfig.DriverConfig.CoreConfig.Env)
 		}
+		if trcshDriverConfig.DriverConfig.IsDrone && eUtils.IsWindows() {
+			// Can this be enabled without disrupting the kernel on linux?
+			trcshDriverConfig.DriverConfig.OutputMemCache = false
+		}
 		err = trcconfigbase.CommonMain(&envDefaultPtr, &gTrcshConfig.EnvContext, &tokenName, &region, nil, deployArgLines, trcshDriverConfig.DriverConfig)
 	case "trcsub":
-		trcshDriverConfig.DriverConfig.EndDir = trcshDriverConfig.DriverConfig.EndDir + "/trc_templates"
+		// Save original EndDir and restore after trcsub completes
+		originalEndDir := trcshDriverConfig.DriverConfig.EndDir
+		templateEndDir := trcshDriverConfig.DriverConfig.EndDir + "/trc_templates"
+		if trcshDriverConfig.DriverConfig.SubOutputMemCache && trcshDriverConfig.DriverConfig.MemFs != nil {
+			cachePath := strings.ReplaceAll(templateEndDir, "\\", "/")
+			cachePath = strings.TrimPrefix(cachePath, "./")
+			cachePath = strings.TrimPrefix(cachePath, "/")
+			if cachePath != "" && cachePath != "." {
+				trcshDriverConfig.DriverConfig.MemFs.ClearCache(cachePath)
+			}
+		}
+		trcshDriverConfig.DriverConfig.EndDir = templateEndDir
 		err = trcsubbase.CommonMain(&envDefaultPtr, &gTrcshConfig.EnvContext, &tokenName, nil, deployArgLines, trcshDriverConfig.DriverConfig)
+		trcshDriverConfig.DriverConfig.EndDir = originalEndDir
 	}
 	trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf("Role runner complete: %s\n", control)
 
@@ -1198,18 +1545,20 @@ func processPluginCmds(trcKubeDeploymentConfig **kube.TrcKubeConfig,
 			// Prepare the configuration triggering mechanism.
 			// Bootstrap deployment is replaced during callback with the agent name.
 			gAgentConfig, _, errAgentLoad = capauth.NewAgentConfig(
-				gTrcshConfig.TokenCache,
+				trcshDriverConfig.DriverConfig,
 				"config_token_pluginany",
 				env,
 				deployCtlAcceptRemote,
 				deployCtlInterrupted,
 				false,
 				gTrcshConfig.IsShellRunner,
-				trcshDriverConfig.DriverConfig.CoreConfig.Log)
+				trcshDriverConfig.DriverConfig.CoreConfig.Log,
+			)
 			if errAgentLoad != nil {
 				trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf("Permissions failure.  Incorrect deployment\n")
 				eUtils.LogSyncAndExit(trcshDriverConfig.DriverConfig.CoreConfig.Log, "Permissions failure.  Incorrect deployment\n", 126)
 			}
+
 			if gAgentConfig.FeatherContext == nil {
 				fmt.Fprintf(os.Stderr, "Warning!  Permissions failure.  Incorrect feathering\n")
 			}
@@ -1225,6 +1574,7 @@ func processPluginCmds(trcKubeDeploymentConfig **kube.TrcKubeConfig,
 				gAgentConfig.HandshakeCode,
 				new(string),
 				&env,
+				gAgentConfig.TLSConfig,
 				deployCtlAcceptRemote,
 				deployCtlInterrupted)
 			if trcshDriverConfig.DriverConfig.CoreConfig.Log != nil {
@@ -1245,6 +1595,7 @@ func processPluginCmds(trcKubeDeploymentConfig **kube.TrcKubeConfig,
 			*trcKubeDeploymentConfig, kubeInitErr = kube.InitTrcKubeConfig(gTrcshConfig, trcshDriverConfig.DriverConfig.CoreConfig)
 			if kubeInitErr != nil {
 				fmt.Fprintln(os.Stderr, kubeInitErr)
+				fmt.Fprintln(os.Stdout, kubeInitErr)
 				return
 			}
 			trcshDriverConfig.DriverConfig.CoreConfig.Log.Println("Setting kube config setup complete")
@@ -1260,7 +1611,7 @@ func processPluginCmds(trcKubeDeploymentConfig **kube.TrcKubeConfig,
 		}(trcshDriverConfig.DriverConfig)
 
 		select {
-		case <-time.After(15 * time.Second):
+		case <-time.After(kubectlCommandTimeout(os.Args)):
 			eUtils.LogSyncAndExit(trcshDriverConfig.DriverConfig.CoreConfig.Log, "Kubernetes connection stalled or timed out.  Possible kubernetes ip change", -1)
 		case kubeErr := <-kubectlErrChan:
 			if kubeErr != nil {
@@ -1270,9 +1621,9 @@ func processPluginCmds(trcKubeDeploymentConfig **kube.TrcKubeConfig,
 	}
 }
 
-func processDroneCmds(trcKubeDeploymentConfig *kube.TrcKubeConfig,
-	onceKubeInit *sync.Once,
-	PipeOS trcshio.TrcshReadWriteCloser,
+func processDroneCmds(_ *kube.TrcKubeConfig,
+	_ *sync.Once,
+	_ trcshio.TrcshReadWriteCloser,
 	region string,
 	trcshDriverConfig *capauth.TrcshDriverConfig,
 	control string,
@@ -1296,11 +1647,31 @@ func processDroneCmds(trcKubeDeploymentConfig *kube.TrcKubeConfig,
 //	dronePtr: Pointer to drone flag.
 func ProcessDeploy(featherCtx *cap.FeatherContext,
 	trcshDriverConfig *capauth.TrcshDriverConfig,
-	deployment string,
 	trcPath string,
 	projectService string,
 	dronePtr *bool,
 ) {
+	endOperation := corememprotectopts.BeginProtectedOperation()
+	finishOperation := func() {
+		if endOperation == nil {
+			return
+		}
+		if err := endOperation(); err != nil {
+			trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf("Deployment memory release incomplete: %v\n", err)
+		}
+		endOperation = nil
+	}
+	defer finishOperation()
+
+	// Extract deployment name from config
+	var deployment string
+	if trcshDriverConfig.DriverConfig.DeploymentConfig != nil {
+		if trcPlugin, ok := (*trcshDriverConfig.DriverConfig.DeploymentConfig)["trcplugin"]; ok {
+			if deploymentName, isString := trcPlugin.(string); isString {
+				deployment = deploymentName
+			}
+		}
+	}
 	pwd, _ := os.Getwd()
 	var content []byte
 
@@ -1329,25 +1700,32 @@ func ProcessDeploy(featherCtx *cap.FeatherContext,
 		}
 		eUtils.LogSyncAndExit(trcshDriverConfig.DriverConfig.CoreConfig.Log, errMsg, -1)
 	}
-	trcshDriverConfig.DriverConfig.CoreConfig.TokenCache.SetVaultAddress(vaultAddress)
+	if err := trcshDriverConfig.DriverConfig.CoreConfig.TokenCache.SetVaultAddress(vaultAddress); err != nil {
+		trcshDriverConfig.DriverConfig.CoreConfig.Log.Print(err)
+		return
+	}
 
 	// Chewbacca: scrub before checkin
 	// This data is generated by TrcshAuth
-	// configRole := os.Getenv("CONFIG_ROLE")
-	// pubRole := os.Getenv("PUB_ROLE")
-	// pluginAny := os.Getenv("PLUGIN_ANY")
-	// fileBytes, _ := os.ReadFile("")
-	// kc := base64.StdEncoding.EncodeToString(fileBytes)
-	// gTrcshConfig = &capauth.TrcShConfig{Env: "dev",
-	//     EnvContext:    "dev",
-	//     TokenCache:    trcshDriverConfig.DriverConfig.CoreConfig.TokenCache,
-	//     KubeConfigPtr: &kc,
-	// }
-	// vAddr := os.Getenv("VAULT_ADDR")
-	// trcshDriverConfig.DriverConfig.CoreConfig.TokenCache.SetVaultAddress(&vAddr)
-	// trcshDriverConfig.DriverConfig.CoreConfig.TokenCache.AddToken("config_token_pluginany", &pluginAny)
-	// trcshDriverConfig.DriverConfig.CoreConfig.TokenCache.AddRoleStr("bamboo", &configRole)
-	// trcshDriverConfig.DriverConfig.CoreConfig.TokenCache.AddRoleStr("pub", &pubRole)
+	//configRole := os.Getenv("CONFIG_ROLE")
+	//pubRole := os.Getenv("PUB_ROLE")
+	//pluginAny := os.Getenv("PLUGIN_ANY")
+	//fileBytes, _ := os.ReadFile("")
+	//kc := base64.StdEncoding.EncodeToString(fileBytes)
+	//gTrcshConfig = &capauth.TrcShConfig{
+	//	Env:           "dev",
+	//	EnvContext:    "dev",
+	//	TokenCache:    trcshDriverConfig.DriverConfig.CoreConfig.TokenCache,
+	//	KubeConfigPtr: &kc,
+	//}
+	//vAddr := os.Getenv("VAULT_ADDR")
+	//if vAddr != "" {
+	// Only override vault address if VAULT_ADDR env var is explicitly set
+	//	trcshDriverConfig.DriverConfig.CoreConfig.TokenCache.SetVaultAddress(&vAddr)
+	//}
+	//trcshDriverConfig.DriverConfig.CoreConfig.TokenCache.AddToken("config_token_pluginany", &pluginAny)
+	//trcshDriverConfig.DriverConfig.CoreConfig.TokenCache.AddRoleStr("bamboo", &configRole)
+	//trcshDriverConfig.DriverConfig.CoreConfig.TokenCache.AddRoleStr("pub", &pubRole)
 	// Chewbacca: end scrub
 
 	trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf("Auth..")
@@ -1362,39 +1740,45 @@ func ProcessDeploy(featherCtx *cap.FeatherContext,
 	authTokenName := "vault_token_azuredeploy"
 	autoErr := eUtils.AutoAuth(trcshDriverConfig.DriverConfig, &authTokenName, &deployTokenPtr, &authTokenEnv, &trcshEnvBasis, &currentRoleEntity, false)
 	if autoErr != nil || eUtils.RefLength(trcshDriverConfig.DriverConfig.CoreConfig.TokenCache.GetToken("vault_token_azuredeploy")) == 0 {
-		eUtils.LogSyncAndExit(trcshDriverConfig.DriverConfig.CoreConfig.Log, fmt.Sprintf("Unable to auth: %s\n", autoErr.Error()), -1)
+		if autoErr != nil {
+			eUtils.LogSyncAndExit(trcshDriverConfig.DriverConfig.CoreConfig.Log, fmt.Sprintf("Unable to auth: %s\n", autoErr.Error()), -1)
+		} else {
+			eUtils.LogSyncAndExit(trcshDriverConfig.DriverConfig.CoreConfig.Log, "Unable to auth: deployment token empty\n", -1)
+		}
 	}
 
 	trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf("Bootstrap..")
 	var err error
-	retries := 0
-	for {
-		if gTrcshConfig == nil || !gTrcshConfig.IsValid(trcshDriverConfig, gAgentConfig) {
-			// Loop until we have something usable...
-			gTrcshConfig, err = trcshauth.TrcshAuth(featherCtx, gAgentConfig, trcshDriverConfig)
-			if err != nil {
-				trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf(".")
-				time.Sleep(time.Second)
+	gTrcshConfigOnce.Do(func() {
+		retries := 0
+		backoff := time.Second
+		const maxBackoff = 5 * time.Minute
+		for {
+			if gTrcshConfig == nil || !gTrcshConfig.IsValid(trcshDriverConfig, gAgentConfig) {
+				// Loop until we have something usable...
+				gTrcshConfig, err = trcshauth.TrcshAuth(featherCtx, gAgentConfig, trcshDriverConfig)
+				if err != nil {
+					trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf(".")
+					time.Sleep(backoff)
+					if eUtils.IsWindows() && backoff < maxBackoff {
+						backoff *= 2
+					}
+					retries = retries + 1
+					if retries >= 7 {
+						eUtils.LogSyncAndExit(trcshDriverConfig.DriverConfig.CoreConfig.Log, "pipeline auth setup failure.  Cannot continue.\n", 124)
+					}
+					continue
+				}
 				retries = retries + 1
 				if trcshDriverConfig.DriverConfig.CoreConfig.IsShell && retries >= 7 {
-					eUtils.LogSyncAndExit(trcshDriverConfig.DriverConfig.CoreConfig.Log, "pipeline auth setup failure.  Cannot continue.\n", 124)
+					eUtils.LogSyncAndExit(trcshDriverConfig.DriverConfig.CoreConfig.Log, "pipeline auth setup partial failure.  Cannot continue.\n", 124)
 				}
-				continue
+				trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf("Auth re-loaded %s\n", trcshDriverConfig.DriverConfig.CoreConfig.EnvBasis)
 			} else {
-				if retries > 0 {
-					time.Sleep(time.Second)
-				}
+				break
 			}
-			retries = retries + 1
-			if trcshDriverConfig.DriverConfig.CoreConfig.IsShell && retries >= 7 {
-				eUtils.LogSyncAndExit(trcshDriverConfig.DriverConfig.CoreConfig.Log, "pipeline auth setup partial failure.  Cannot continue.\n", 124)
-			}
-			trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf("Auth re-loaded %s\n", trcshDriverConfig.DriverConfig.CoreConfig.EnvBasis)
-		} else {
-			break
 		}
-	}
-	// Chewbacca: Begin dbg comment
+	})
 	mergedEnvBasis := trcshDriverConfig.DriverConfig.CoreConfig.EnvBasis
 
 	if len(mergedEnvBasis) == 0 {
@@ -1404,7 +1788,6 @@ func ProcessDeploy(featherCtx *cap.FeatherContext,
 		}
 	}
 
-	// End dbg comment
 	if trcshDriverConfig.DriverConfig.CoreConfig.IsShell {
 		trcshDriverConfig.DriverConfig.CoreConfig.Log.Println("Session Authorized")
 	} else {
@@ -1414,55 +1797,43 @@ func ProcessDeploy(featherCtx *cap.FeatherContext,
 	// Set up a separate deployer config for the deployer process.
 	var deployerDriverConfig config.DriverConfig
 	deployerDriverConfig.CoreConfig = trcshDriverConfig.DriverConfig.CoreConfig
+	deployerDriverConfig.IsDrone = trcshDriverConfig.DriverConfig.IsDrone
 	deployerDriverConfig.SubOutputMemCache = true
 	deployerDriverConfig.OutputMemCache = true
 	deployerDriverConfig.ReadMemCache = true
 	deployerDriverConfig.ZeroConfig = true
 	deployerDriverConfig.MemFs = trcshmemfs.NewTrcshMemFs()
+	deployerDriverConfig.DeploymentConfig = trcshDriverConfig.DriverConfig.DeploymentConfig
 
-	if kernelopts.BuildOptions.IsKernel() || ((len(os.Args) > 1) && len(trcPath) > 0) && !strings.Contains(pwd, "TrcDeploy") {
+	if trcshDriverConfig.DriverConfig.CoreConfig.IsShell ||
+		(trcshDriverConfig.DriverConfig.DeploymentConfig != nil &&
+			(*trcshDriverConfig.DriverConfig.DeploymentConfig)["trctype"] != nil &&
+			((*trcshDriverConfig.DriverConfig.DeploymentConfig)["trctype"].(string) == "trcshpluginservice" ||
+				(*trcshDriverConfig.DriverConfig.DeploymentConfig)["trctype"].(string) == "trcflowpluginservice" ||
+				(*trcshDriverConfig.DriverConfig.DeploymentConfig)["trctype"].(string) == "trcshcmdtoolplugin" ||
+				(*trcshDriverConfig.DriverConfig.DeploymentConfig)["trctype"].(string) == "kernelplugin")) {
 		// Generate trc code...
 		deployerDriverConfig.CoreConfig.Log.Println("Preload setup")
-		// Chewbacca: Continue shellRunner
-		if kernelopts.BuildOptions.IsKernel() || gTrcshConfig.IsShellRunner {
-			pluginMap := map[string]any{"pluginName": deployment}
-			tokenNamePtr := deployerDriverConfig.CoreConfig.GetCurrentToken("config_token_%s")
-
-			roleEntity := "bamboo"
-			tokenPtr := new(string)
-			autoErr := eUtils.AutoAuth(&deployerDriverConfig, tokenNamePtr, &tokenPtr, &mergedEnvBasis, &mergedEnvBasis, &roleEntity, false)
-			if autoErr != nil {
-				deployerDriverConfig.CoreConfig.Log.Printf("Kernel Missing auth components: %s.\n", deployment)
-				return
-			}
-
-			mod, err := helperkv.NewModifierFromCoreConfig(
-				deployerDriverConfig.CoreConfig,
-				*tokenNamePtr,
-				mergedEnvBasis, true)
-			if mod != nil {
-				defer mod.Release()
-			}
-			if err != nil {
-				deployerDriverConfig.CoreConfig.Log.Printf("Kernel Missing mod components: %s.\n", deployment)
-				return
-			}
-			mod.Env = deployerDriverConfig.CoreConfig.EnvBasis
-
-			certifyMap, err := pluginutil.GetPluginCertifyMap(mod, pluginMap)
-			if err != nil {
-				deployerDriverConfig.CoreConfig.Log.Printf("Kernel Missing plugin certification: %s.\n", deployment)
-				return
-			}
-			if pjService, ok := certifyMap["trcprojectservice"]; ok {
-				projectService = pjService.(string)
+		if trcshDriverConfig.DriverConfig.DeploymentConfig != nil {
+			if pjService, ok := (*trcshDriverConfig.DriverConfig.DeploymentConfig)["trcprojectservice"]; ok {
+				if pjServiceStr, isString := pjService.(string); isString {
+					projectService = pjServiceStr
+				} else {
+					deployerDriverConfig.CoreConfig.Log.Printf("Kernel Missing plugin component project service: %s.\n", deployment)
+					return
+				}
 			} else {
 				deployerDriverConfig.CoreConfig.Log.Printf("Kernel Missing plugin component project service: %s.\n", deployment)
 				return
 			}
 
-			if trcBootstrap, ok := certifyMap["trcbootstrap"]; ok && strings.Contains(trcBootstrap.(string), "/deploy/") {
-				trcPath = trcBootstrap.(string)
+			if trcBootstrap, ok := (*trcshDriverConfig.DriverConfig.DeploymentConfig)["trcbootstrap"]; ok {
+				if bootstrapStr, isString := trcBootstrap.(string); isString && strings.Contains(bootstrapStr, "/deploy/") {
+					trcPath = bootstrapStr
+				} else {
+					deployerDriverConfig.CoreConfig.Log.Printf("Plugin %s missing plugin component bootstrap.\n", deployment)
+					return
+				}
 			} else {
 				deployerDriverConfig.CoreConfig.Log.Printf("Plugin %s missing plugin component bootstrap.\n", deployment)
 				return
@@ -1547,7 +1918,7 @@ func ProcessDeploy(featherCtx *cap.FeatherContext,
 		}
 		trcshDriverConfig.DriverConfig.CoreConfig.Log.Println("Processing trcshell")
 	} else {
-		if !strings.Contains(pwd, "TrcDeploy") || len(trcshDriverConfig.DriverConfig.DeploymentConfig) == 0 {
+		if !strings.Contains(pwd, "TrcDeploy") || trcshDriverConfig.DriverConfig.DeploymentConfig == nil || len(*trcshDriverConfig.DriverConfig.DeploymentConfig) == 0 {
 			fmt.Fprintln(os.Stderr, "Processing manual trcshell")
 			if trcshDriverConfig.DriverConfig.CoreConfig.EnvBasis == "itdev" {
 				content, err = os.ReadFile(pwd + "/deploy/buildtest.trc")
@@ -1565,7 +1936,9 @@ func ProcessDeploy(featherCtx *cap.FeatherContext,
 	}
 
 collaboratorReRun:
-	if featherCtx != nil && content == nil {
+	if featherCtx != nil && content == nil && trcshDriverConfig.DriverConfig.DeploymentConfig != nil && (*trcshDriverConfig.DriverConfig.DeploymentConfig)["trctype"] != nil && (*trcshDriverConfig.DriverConfig.DeploymentConfig)["trctype"].(string) == "trcshservice" {
+		finishOperation()
+
 		// Start with a clean cache always.
 		if trcshDriverConfig.DriverConfig != nil && trcshDriverConfig.DriverConfig.MemFs != nil {
 			trcshDriverConfig.DriverConfig.MemFs.ClearCache(".")
@@ -1580,15 +1953,39 @@ collaboratorReRun:
 			}
 		}
 
+		endOperation = corememprotectopts.BeginProtectedOperation()
 		content, err = deployutil.LoadPluginDeploymentScript(trcshDriverConfig, gTrcshConfig, pwd)
 		if err != nil {
-			trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf("Failure to load deployment: %s\n", trcshDriverConfig.DriverConfig.DeploymentConfig["trcplugin"])
+			deploymentName := "<unknown>"
+			if trcshDriverConfig.DriverConfig.DeploymentConfig != nil {
+				if plugin, ok := (*trcshDriverConfig.DriverConfig.DeploymentConfig)["trcplugin"]; ok {
+					deploymentName = plugin.(string)
+				}
+				trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf("Failure to load deployment: %s - Error: %s\n", deploymentName, err.Error())
+				// Check for missing projectservice - fail fast instead of infinite retry
+				if strings.Contains(err.Error(), "missing projectservice") {
+					trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf("FATAL: Plugin deployment configuration incomplete. Missing trcprojectservice field in Certify data for plugin: %s\n", deploymentName)
+					cap.FeatherCtlEmit(featherCtx, MODE_PERCH_STR, *featherCtx.SessionIdentifier, true)
+					if eUtils.IsWindows() {
+						trcshDriverConfig.DriverConfig.CoreConfig.Log.Println("Deployment configuration error - exiting")
+						return
+					} else {
+						eUtils.LogSyncAndExit(featherCtx.Log, "Deployment configuration error - missing trcprojectservice\n", 1)
+					}
+				}
+			} else {
+				trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf("Failure to load deployment: <unknown>\n")
+			}
+			finishOperation()
 			time.Sleep(time.Minute)
 			content = nil
 			goto collaboratorReRun
 		}
 	}
 
+	if endOperation == nil {
+		endOperation = corememprotectopts.BeginProtectedOperation()
+	}
 	deployArgLines := strings.Split(string(content), "\n")
 	configCount := strings.Count(string(content), "trcconfig") // Uses this to close result channel on last run.
 	argsOrig := os.Args
@@ -1604,6 +2001,9 @@ collaboratorReRun:
 		}
 		// Print current process line.
 		if trcshDriverConfig.DriverConfig.CoreConfig.IsEditor {
+			trcshDriverConfig.DriverConfig.CoreConfig.Log.Println(deployPipeline)
+		} else if kernelopts.BuildOptions.IsKernelZ() {
+			// Log to trcsh.log instead of stderr when trcshkernelz build tag is used
 			trcshDriverConfig.DriverConfig.CoreConfig.Log.Println(deployPipeline)
 		} else {
 			fmt.Fprintln(os.Stderr, deployPipeline)
@@ -1622,6 +2022,13 @@ collaboratorReRun:
 			deployLine = strings.TrimSpace(deployLine)
 			deployArgs := strings.Split(deployLine, " ")
 			control := deployArgs[0]
+			if control == "trcplgtool" &&
+				strings.Contains(deployLine, "-codebundledeploy") &&
+				(kernelopts.BuildOptions.IsKernelZ() || // Running hive-z or hive-k locally/hardwired skips codebundledeploys
+					(coreopts.BuildOptions.IsKubeRunnable() && plugincoreopts.BuildOptions.IsPluginHardwired())) {
+				trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf("Skipping codebundledeploy for plugin: %s\n", (*trcshDriverConfig.DriverConfig.DeploymentConfig)["trcplugin"])
+				continue
+			}
 			if len(deployArgs) > 1 {
 				envArgIndex := -1
 
@@ -1670,7 +2077,8 @@ collaboratorReRun:
 					control,
 					argsOrig,
 					strings.Split(deployLine, " "),
-					&configCount)
+					&configCount,
+				)
 				if err != nil {
 					if strings.Contains(err.Error(), "Forbidden") {
 						// Critical agent setup error.
@@ -1705,59 +2113,38 @@ collaboratorReRun:
 					control,
 					argsOrig,
 					strings.Split(deployLine, " "),
-					&configCount)
+					&configCount,
+				)
 			}
 		}
 	}
 	if *dronePtr && !gTrcshConfig.IsShellRunner {
-		completeOnce := false
+		closeCleanupMessaging(trcshDriverConfig)
+		finishOperation()
+		sawCompletionRun := atomic.LoadInt64(&featherCtx.RunState) == cap.RUNNING
 		for {
-			if atomic.LoadInt64(&featherCtx.RunState) == cap.RUNNING {
-				if !completeOnce {
-					closeCleanupMessaging(trcshDriverConfig)
-					completeOnce = true
-				}
-				time.Sleep(time.Second)
-			} else {
-				break
+			state := atomic.LoadInt64(&featherCtx.RunState)
+			if state == cap.RUNNING {
+				sawCompletionRun = true
+			} else if sawCompletionRun && state == cap.RUN_STARTED {
+				// Only rearm once the emitter has fully returned to its idle perch state.
+				content = nil
+				goto collaboratorReRun
 			}
+			time.Sleep(100 * time.Millisecond)
 		}
-		content = nil
-		goto collaboratorReRun
+	}
+	if kernelopts.BuildOptions.IsKernel() && featherCtx != nil {
+		closeCleanupMessaging(trcshDriverConfig)
 	}
 	// Make the arguments in the script -> os.args.
 }
 
 func closeCleanupMessaging(trcshDriverConfig *capauth.TrcshDriverConfig) {
-	lastCtlChanLen := 0
-	waitCtr := 0
-	for {
-		ctlChanLen := len(trcshDriverConfig.DriverConfig.DeploymentCtlMessageChan)
-		if ctlChanLen > 0 && waitCtr < 10 {
-			if lastCtlChanLen != ctlChanLen {
-				waitCtr = 0
-			} else {
-				waitCtr++
-			}
-			lastCtlChanLen = ctlChanLen
-			time.Sleep(1 * time.Second)
-		} else {
-			if waitCtr == 10 {
-				for {
-					if len(trcshDriverConfig.DriverConfig.DeploymentCtlMessageChan) > 0 {
-						select {
-						case <-trcshDriverConfig.DriverConfig.DeploymentCtlMessageChan:
-						default:
-							break
-						}
-					}
-				}
-			} else {
-				trcshDriverConfig.DriverConfig.DeploymentCtlMessageChan <- "..."
-			}
-			trcshDriverConfig.DriverConfig.DeploymentCtlMessageChan <- cap.CTL_COMPLETE
-			atomic.StoreInt64(&trcshDriverConfig.FeatherCtx.RunState, cap.RUN_STARTED)
-			break
-		}
-	}
+	// DeploymentCtlMessageChan is FIFO and FeatherCtlEmitter processes each message
+	// sequentially (waits for controller ack before pulling the next). Appending
+	// CTL_COMPLETE after all deploy lines guarantees it is processed last, with no
+	// polling or sleeping required.
+	trcshDriverConfig.DriverConfig.DeploymentCtlMessageChan <- "..."
+	trcshDriverConfig.DriverConfig.DeploymentCtlMessageChan <- cap.CTL_COMPLETE
 }

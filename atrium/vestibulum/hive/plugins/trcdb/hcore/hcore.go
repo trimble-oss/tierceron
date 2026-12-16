@@ -17,6 +17,7 @@ import (
 	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig"
 	coreprod "github.com/trimble-oss/tierceron-core/v2/prod"
 	coreutil "github.com/trimble-oss/tierceron-core/v2/util"
+	"github.com/trimble-oss/tierceron/atrium/vestibulum/hive/plugins/routinglog"
 
 	flowcore "github.com/trimble-oss/tierceron-core/v2/flow"
 )
@@ -252,6 +253,14 @@ func SetTrcdbChatMessageHandlerFunc(f func(event *core.ChatMsg) (string, error))
 	trcdbChatMessageHandlerFunc = f
 }
 
+var trcdbExchangeHandlerFunc func(flowcore.FlowMachineContext, *core.TrcdbExchange) bool
+
+// SetTrcdbExchangeHandlerFunc registers an extension for custom exchanges.
+// Returning true means the extension populated the response, including failures.
+func SetTrcdbExchangeHandlerFunc(f func(flowcore.FlowMachineContext, *core.TrcdbExchange) bool) {
+	trcdbExchangeHandlerFunc = f
+}
+
 func GetWantedTests(event *core.ChatMsg) (map[string]bool, string) {
 	var argosId string
 	testsSet := map[string]bool{}
@@ -313,25 +322,35 @@ func TrcdbChatMessageHandler(event *core.ChatMsg) (string, error) {
 	return trcdbChatMessageHandlerFunc(event)
 }
 
-func chat_receiver(chat_receive_chan chan *core.ChatMsg) {
+func chatReceiver(chatReceiverChan chan *core.ChatMsg) {
 	for {
-		event := <-chat_receive_chan
+		event := <-chatReceiverChan
 		switch {
 		case event == nil:
 			continue
 		case *event.Name == "SHUTDOWN":
 			configContext.Log.Println("trcdb shutting down message receiver")
 			return
-		case event.Response != nil && *((*event).Response) == "Service unavailable":
+		case event.Response != nil && *(*event).Response == "Service unavailable":
 			configContext.Log.Println("Trcdb unable to access chat service.")
 			return
 		case event.ChatId != nil && (*event).ChatId != nil && *event.ChatId == "PROGRESS":
-			configContext.Log.Println("Sending progress results back to kernel.")
+			routinglog.LogRouting(configContext.Log, "Sending progress results back to kernel.")
 			progressResp := "Running Trcdb Queries..."
 			(*event).Response = &progressResp
 			*configContext.ChatSenderChan <- event
 		case event.ChatId != nil && (*event).ChatId != nil && *event.ChatId != "PROGRESS" && event.TrcdbExchange != nil && (*event).TrcdbExchange != nil:
-			configContext.Log.Println("Received trcdb request.")
+			routinglog.LogRouting(configContext.Log, "Received trcdb request.")
+			if event.TrcdbExchange.Operation == "LIBRARY" {
+				event.TrcdbExchange.Response = core.TrcdbResponse{}
+				if _, err := TrcdbChatMessageHandler(event); err != nil {
+					configContext.Log.Printf("Trcdb library request rejected: %v", err)
+				}
+				response := "Handled Trcdb library request"
+				event.Response = &response
+				*configContext.ChatSenderChan <- event
+				continue
+			}
 			if event.Name != nil && strings.Contains(*event.Name, ":") {
 				pluginFlow := strings.Split(*event.Name, ":")
 				if len(pluginFlow) > 1 {
@@ -343,7 +362,7 @@ func chat_receiver(chat_receive_chan chan *core.ChatMsg) {
 						tfCtxChatReceiverChan := tfCtx.GetFlowChatMsgReceiverChan()
 						go func(tfCtxChatReceiverChan *chan *core.ChatMsg, msg *core.ChatMsg) {
 							*tfCtxChatReceiverChan <- msg
-							configContext.Log.Printf("Sent request to flow %s\n", flow)
+							routinglog.LogRouting(configContext.Log, "Sent request to flow %s\n", flow)
 						}(tfCtxChatReceiverChan, event)
 					}
 					continue
@@ -352,11 +371,11 @@ func chat_receiver(chat_receive_chan chan *core.ChatMsg) {
 			ProcessTrcdb((*event).TrcdbExchange)
 			handledResponse := "Handled Trcdb request successfully"
 			(*event).Response = &handledResponse
-			configContext.Log.Println("Sending all test results back to kernel.")
+			routinglog.LogRouting(configContext.Log, "Sending all query results back to kernel.")
 
 			*configContext.ChatSenderChan <- event
 		case event.ChatId == nil || (*event).ChatId == nil || (event.ChatId != nil && (*event).ChatId != nil && *event.ChatId != "PIPELINETEST"):
-			GetConfigContext("trcdb").Log.Println("Trcdb received chat message")
+			routinglog.LogRouting(GetConfigContext("trcdb").Log, "Trcdb received chat message")
 			response, err := TrcdbChatMessageHandler(event)
 			if err != nil {
 				GetConfigContext("trcdb").Log.Printf("Trcdb errored with %s\n", err.Error())
@@ -372,7 +391,7 @@ func chat_receiver(chat_receive_chan chan *core.ChatMsg) {
 				}(configContext.ChatSenderChan)
 			}
 		default:
-			configContext.Log.Println("trcdb received chat message")
+			routinglog.LogRouting(configContext.Log, "trcdb received chat message")
 		}
 	}
 }
@@ -388,6 +407,9 @@ func ProcessTrcdb(trcdbExchange *core.TrcdbExchange) {
 	}
 	if len(trcdbExchange.Flows) > 0 {
 		tfmContext.WaitAllFlowsLoaded()
+		if trcdbExchangeHandlerFunc != nil && trcdbExchangeHandlerFunc(tfmContext, trcdbExchange) {
+			return
+		}
 		tfCtx := tfmContext.GetFlowContext(flowcore.FlowNameType(trcdbExchange.Flows[0]))
 		if tfCtx == nil {
 			configContext.Log.Println("No flow context available for TrcdbExchange processing")
@@ -396,9 +418,24 @@ func ProcessTrcdb(trcdbExchange *core.TrcdbExchange) {
 		}
 		query := make(map[string]any)
 		query["TrcQuery"] = trcdbExchange.Query
-		trcdbExchange, _ = tfmContext.CallDBQueryN(trcdbExchange, query, nil, false, trcdbExchange.Operation, nil, "")
+		var notifications []flowcore.FlowNameType
+		if trcdbExchange.Operation == "INSERT" || trcdbExchange.Operation == "UPDATE" || trcdbExchange.Operation == "DELETE" {
+			notifications = []flowcore.FlowNameType{flowcore.FlowNameType(trcdbExchange.Flows[0])}
+		}
+		processedExchange, success := tfmContext.CallDBQueryN(trcdbExchange, query, nil, false, trcdbExchange.Operation, notifications, "")
+		if processedExchange != nil {
+			trcdbExchange.Response = processedExchange.Response
+		} else {
+			if trcdbExchange.Operation != "SELECT" {
+				trcdbExchange.Response.Success = success
+			} else {
+				if len(trcdbExchange.Response.Rows) > 0 {
+					trcdbExchange.Response.Success = true
+				}
+			}
+		}
 		if len(trcdbExchange.Response.Rows) == 0 {
-			configContext.Log.Println("TrcdbExchange operation did not get any results.  returning empty response.")
+			routinglog.LogRouting(configContext.Log, "TrcdbExchange operation did not get any results.  returning empty response.")
 		}
 	} else {
 		configContext.Log.Println("No flow specified for TrcdbExchange processing")
@@ -423,7 +460,6 @@ func start(pluginName string) {
 			configContext.Log.Println(msg, err)
 		})
 	send_dfstat()
-	start_flow_machine_listener()
 	if configContext.CmdSenderChan != nil {
 		*configContext.CmdSenderChan <- core.KernelCmd{
 			Command: core.PLUGIN_EVENT_START,
@@ -434,19 +470,25 @@ func start(pluginName string) {
 	}
 }
 
-func start_flow_machine_listener() {
+func startFlowMachineListener() {
 	if tfmContext == nil || tfmContext.GetFlowChatMsgSenderChan() == nil {
 		configContext.Log.Println("No flow machine context available for trcdb plugin.")
 		return
 	}
 	go func() {
+		configContext.Log.Println("Starting trcdb flow machine listener.")
 		for {
 			event := <-*tfmContext.GetFlowChatMsgSenderChan()
 			if event == nil {
 				continue
 			}
-			if event.TrcdbExchange != nil && len(event.TrcdbExchange.Request.Rows) != 0 {
-				// TODO: Process message from flow
+			configContext.Log.Println("trcdb flow machine listener received message.")
+			if event.TrcdbExchange != nil && len(event.TrcdbExchange.Flows) > 0 {
+				configContext := GetConfigContext("trcdb")
+				go func(csc *chan *core.ChatMsg) {
+					*csc <- event
+				}(configContext.ChatSenderChan)
+				configContext.Log.Printf("trcdb received message for flows: %v\n", event.TrcdbExchange.Flows)
 			}
 		}
 	}()
@@ -492,14 +534,16 @@ func GetConfigPaths(pluginName string) []string {
 func Init(pluginName string, properties *map[string]any) {
 	var err error
 
-	configContext, err = core.Init(properties,
+	configContext, err = core.InitWithPlugin(
+		pluginName,
+		properties,
 		core.TRCSHHIVEK_CERT,
 		core.TRCSHHIVEK_KEY,
 		"",           // No additional config file used/managed by the trcdb plugin itself.
 		"hiveplugin", // Categorize as hiveplugin
 		start,
 		receiver,
-		chat_receiver,
+		chatReceiver,
 	)
 	if err != nil {
 		(*properties)["log"].(*log.Logger).Printf("Initialization error: %v", err)
@@ -515,6 +559,7 @@ func Init(pluginName string, properties *map[string]any) {
 		configContext.Log.Println("No flow context available for trcdb plugin.")
 		return
 	}
+	startFlowMachineListener()
 }
 
 func GetPluginMessages(pluginName string) []string {

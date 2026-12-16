@@ -19,8 +19,9 @@ import (
 )
 
 const (
-	MASHUP_CERT = "Common/MashupCert.crt.mf.tmpl"
-	COMMON_PATH = "config"
+	MASHUP_CERT            = "Common/MashupCert.crt.mf.tmpl"
+	SERVICE_CLIENT_ROOT_CA = "Common/serviceclientcert.pem.mf.tmpl"
+	COMMON_PATH            = "config"
 )
 
 // GetConfigPaths builds the list of config cert paths depending on locality.
@@ -30,19 +31,22 @@ func GetConfigPaths(isLocal bool) []string {
 			COMMON_PATH,
 			tccore.TRCSHHIVEK_CERT,
 			tccore.TRCSHHIVEK_KEY,
+			SERVICE_CLIENT_ROOT_CA,
 		}
 	}
 	return []string{
 		COMMON_PATH,
 		tccore.TRCSHHIVEK_CERT,
 		tccore.TRCSHHIVEK_KEY,
+		SERVICE_CLIENT_ROOT_CA,
 		MASHUP_CERT,
 	}
 }
 
 // InitTrcshTalk contains the original Init logic; caller assigns returned context to its package variable.
 func InitTrcshTalk(pluginName string, properties *map[string]interface{}, startFn func(string), receiverFn func(chan tccore.KernelCmd), chatReceiverFn func(chan *tccore.ChatMsg)) (*tccore.ConfigContext, error) {
-	ctx, err := tccore.Init(properties,
+	ctx, err := tccore.Init(
+		properties,
 		tccore.TRCSHHIVEK_CERT,
 		tccore.TRCSHHIVEK_KEY,
 		COMMON_PATH,
@@ -72,6 +76,20 @@ func AttachMashupCert(ctx *tccore.ConfigContext, properties *map[string]interfac
 	}
 	ctx.Log.Println("Failed to attach mashup cert")
 	return errors.New("missing mashup cert")
+}
+
+func AttachServiceClientRootCA(ctx *tccore.ConfigContext, properties *map[string]interface{}) error {
+	if ctx == nil || properties == nil {
+		return errors.New("nil context or properties")
+	}
+	if cert, ok := (*properties)[SERVICE_CLIENT_ROOT_CA]; ok {
+		certbytes := cert.([]byte)
+		(*ctx.ConfigCerts)[SERVICE_CLIENT_ROOT_CA] = certbytes
+		ctx.Log.Println("Attached service client root CA")
+		return nil
+	}
+	ctx.Log.Println("Failed to attach service client root CA")
+	return errors.New("missing service client root CA")
 }
 
 // SendDFStat finalizes and sends the provided dataflow stat copy.
@@ -121,6 +139,9 @@ func SendErr(ctx *tccore.ConfigContext, dfstat *tccore.TTDINode, err error) {
 
 // StopServer encapsulates server shutdown mechanics (excluding global resets handled by caller).
 func StopServer(ctx *tccore.ConfigContext, grpcServer interface{ Stop() }, dfstat *tccore.TTDINode, shutdownChan chan bool, shutdownConfirmChan chan bool, pluginName string) {
+	if ctx != nil && resolveTrcshTalkMode(ctx.Config) == ModeHubClient {
+		SetHubCommandClient(nil)
+	}
 	if ctx != nil {
 		ctx.Log.Println("Trcshtalk received shutdown message from kernel.")
 		ctx.Log.Println("Stopping server")
@@ -152,7 +173,7 @@ func StopServer(ctx *tccore.ConfigContext, grpcServer interface{ Stop() }, dfsta
 }
 
 // ChatReceiver is intentionally empty for this plugin.
-func ChatReceiver(rec_chan chan *tccore.ChatMsg) {}
+func ChatReceiver(chatReceiverChan chan *tccore.ChatMsg) {}
 
 // LogPluginVersion computes and prints a sha256 of the plugin binary if present.
 func LogPluginVersion(path string) {
@@ -226,7 +247,7 @@ func StartCore(
 		return "", nil, nil, errors.New("invalid port type")
 	}
 
-	// server_mode currently not influencing generic start behavior; ignored here.
+	// trcshtalk_mode currently not influencing generic start behavior here; StartWithServerModes handles it.
 
 	ctx.Log.Printf("Server listening on :%d\n", trcshtalkPort)
 	lis, gServer, serr := InitServer(trcshtalkPort,
@@ -238,6 +259,7 @@ func StartCore(
 	}
 
 	grpc_health_v1.RegisterHealthServer(gServer, health.NewServer())
+	RegisterHubCommandService(gServer, ctx)
 	if registerFn != nil {
 		registerFn(gServer)
 	}

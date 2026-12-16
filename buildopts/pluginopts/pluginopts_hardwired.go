@@ -1,5 +1,4 @@
-//go:build hardwired
-// +build hardwired
+//go:build hardwired && !trcshkernelz
 
 package pluginopts
 
@@ -9,8 +8,10 @@ import (
 	trcdbcore "github.com/trimble-oss/tierceron/atrium/vestibulum/hive/plugins/trcdb/hcore"
 	fcore "github.com/trimble-oss/tierceron/atrium/vestibulum/hive/plugins/trcfenestra/hcore"
 	hccore "github.com/trimble-oss/tierceron/atrium/vestibulum/hive/plugins/trchealthcheck/hcore"
+	pcore "github.com/trimble-oss/tierceron/atrium/vestibulum/hive/plugins/trcprocurator/tcore"
 	rcore "github.com/trimble-oss/tierceron/atrium/vestibulum/hive/plugins/trcrosea/hcore"
 	score "github.com/trimble-oss/tierceron/atrium/vestibulum/hive/plugins/trcspiralis/hcore"
+	trcshcore "github.com/trimble-oss/tierceron/atrium/vestibulum/hive/plugins/trctrcsh/core"
 	"github.com/trimble-oss/tierceron/buildopts/coreopts"
 )
 
@@ -27,6 +28,10 @@ func GetConfigPaths(pluginName string) []string {
 		return rcore.GetConfigPaths(pluginName)
 	case "trcdb":
 		return trcdbcore.GetConfigPaths(pluginName)
+	case "procurator":
+		return pcore.GetConfigPaths(pluginName)
+	case "trcsh":
+		return trcshcore.GetConfigPaths(pluginName)
 	}
 	return []string{}
 }
@@ -44,6 +49,10 @@ func Init(pluginName string, properties *map[string]any) {
 		rcore.Init(pluginName, properties)
 	case "trcdb":
 		trcdbcore.Init(pluginName, properties)
+	case "procurator":
+		pcore.Init(pluginName, properties)
+	case "trcsh":
+		trcshcore.Init(pluginName, properties)
 	}
 }
 
@@ -75,6 +84,10 @@ func GetPluginMessages(pluginName string) []string {
 		return rcore.GetPluginMessages(pluginName)
 	case "trcdb":
 		return trcdbcore.GetPluginMessages(pluginName)
+	case "procurator":
+		return pcore.GetPluginMessages(pluginName)
+	case "trcsh":
+		return trcshcore.GetPluginMessages(pluginName)
 	}
 	return []string{}
 }

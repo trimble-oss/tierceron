@@ -25,6 +25,7 @@ import (
 	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig/cache"
 	"github.com/trimble-oss/tierceron/buildopts"
 	"github.com/trimble-oss/tierceron/buildopts/coreopts"
+	"github.com/trimble-oss/tierceron/buildopts/harbingeropts"
 	trcvutils "github.com/trimble-oss/tierceron/pkg/core/util"
 	eUtils "github.com/trimble-oss/tierceron/pkg/utils"
 
@@ -271,16 +272,20 @@ func ProcessPluginEnvConfig(processFlowConfig trcvutils.ProcessFlowConfig,
 	pluginEnvConfig = processFlowConfig(pluginEnvConfig)
 	logger.Println("Begin processFlows for env: " + env.(string))
 	if memonly.IsMemonly() {
-		logger.Println("Unlocking everything.")
-		memprotectopts.MemUnprotectAll(nil)
 		for _, environmentConfig := range environmentConfigs {
-			for _, value := range environmentConfig.(map[string]any) {
+			config := environmentConfig.(map[string]any)
+			for key, value := range config {
 				if valueSlice, isValueSlice := value.([]string); isValueSlice {
-					for _, valueEntry := range valueSlice {
-						memprotectopts.MemProtect(nil, &valueEntry)
+					for i := range valueSlice {
+						if err := memprotectopts.MemProtect(nil, &valueSlice[i]); err != nil {
+							return err
+						}
 					}
 				} else if valueString, isValueString := value.(string); isValueString {
-					memprotectopts.MemProtect(nil, &valueString)
+					if err := memprotectopts.MemProtect(nil, &valueString); err != nil {
+						return err
+					}
+					config[key] = valueString
 				} else if _, isBool := value.(bool); isBool {
 					// memprotectopts.MemProtect(nil, &valueString)
 					// TODO: no need to lock bools
@@ -289,7 +294,10 @@ func ProcessPluginEnvConfig(processFlowConfig trcvutils.ProcessFlowConfig,
 		}
 		logger.Println("Finished selective locks.")
 	}
-	tokenCache := cache.NewTokenCache(fmt.Sprintf("config_token_%s_unrestricted", pluginEnvConfig["env"]), eUtils.RefMap(pluginEnvConfig, "tokenptr"), eUtils.RefMap(pluginEnvConfig, "vaddress"))
+	tokenCache, err := cache.NewTokenCache(fmt.Sprintf("config_token_%s_unrestricted", pluginEnvConfig["env"]), eUtils.RefMap(pluginEnvConfig, "tokenptr"), eUtils.RefMap(pluginEnvConfig, "vaddress"))
+	if err != nil {
+		return err
+	}
 
 	go func(pec map[string]any, l *log.Logger) {
 		if prod.IsProd() {
@@ -298,6 +306,9 @@ func ProcessPluginEnvConfig(processFlowConfig trcvutils.ProcessFlowConfig,
 			pec["pluginName"] = "trc-vault-plugin"
 		}
 		flowMachineInitContext := flowcore.FlowMachineInitContext{
+			GetIdColumnType:             harbingeropts.BuildOptions.GetIdColumnType,
+			TableGrantNotify:            harbingeropts.BuildOptions.TableGrantNotify,
+			BuildTableGrant:             harbingeropts.BuildOptions.BuildTableGrant,
 			FlowMachineInterfaceConfigs: map[string]any{},
 			GetDatabaseName:             coreopts.BuildOptions.GetDatabaseName,
 			IsSupportedFlow:             coreopts.BuildOptions.IsSupportedFlow,
@@ -319,7 +330,7 @@ func ProcessPluginEnvConfig(processFlowConfig trcvutils.ProcessFlowConfig,
 			FlowController:      flowopts.BuildOptions.ProcessFlowController,
 			TestFlowController:  testopts.BuildOptions.ProcessTestFlowController,
 		}
-		driverConfig, driverConfigErr := eUtils.InitDriverConfigForPlugin(pec, tokenCache, fmt.Sprintf("config_token_%s_unrestricted", pluginEnvConfig["env"]), l)
+		driverConfig, driverConfigErr := eUtils.InitDriverConfigForPlugin(pec, tokenCache, fmt.Sprintf("config_token_%s_unrestricted", pec["env"]), l)
 		if driverConfigErr != nil {
 			l.Printf("Flow %s had an error: %s\n", pec["trcplugin"], driverConfigErr.Error())
 		}
@@ -447,11 +458,15 @@ func TrcRead(ctx context.Context, req *logical.Request, data *framework.FieldDat
 			return nil, mTokenErr
 		}
 		token := vData["token"].(string)
-		memprotectopts.MemProtect(nil, &token)
+		if err := memprotectopts.MemProtect(nil, &token); err != nil {
+			return nil, err
+		}
 		tokenEnvMap["tokenptr"] = &token
 		tokenEnvMap["caddress"] = vData["caddress"]
 		ctoken := vData["ctoken"].(string)
-		memprotectopts.MemProtect(nil, &ctoken)
+		if err := memprotectopts.MemProtect(nil, &ctoken); err != nil {
+			return nil, err
+		}
 		tokenEnvMap["ctokenptr"] = &ctoken
 
 		logger.Println("Read Pushing env: " + tokenEnvMap["env"].(string))
@@ -478,7 +493,9 @@ func TrcCreate(ctx context.Context, req *logical.Request, data *framework.FieldD
 
 	if t, tokenOk := data.GetOk("token"); tokenOk {
 		token := t.(string)
-		memprotectopts.MemProtect(nil, &token)
+		if err := memprotectopts.MemProtect(nil, &token); err != nil {
+			return nil, err
+		}
 		tokenEnvMap["tokenptr"] = &token
 	} else {
 		return nil, errors.New("Token required.")
@@ -491,7 +508,9 @@ func TrcCreate(ctx context.Context, req *logical.Request, data *framework.FieldD
 	}
 	if ct, tokenOK := data.GetOk("ctoken"); tokenOK {
 		ctoken := ct.(string)
-		memprotectopts.MemProtect(nil, &ctoken)
+		if err := memprotectopts.MemProtect(nil, &ctoken); err != nil {
+			return nil, err
+		}
 		tokenEnvMap["ctokenptr"] = &ctoken
 	} else {
 		return nil, errors.New("ctoken required.")
@@ -582,7 +601,9 @@ func TrcUpdate(ctx context.Context, req *logical.Request, data *framework.FieldD
 
 			if ct, tokenOK := data.GetOk("ctoken"); tokenOK {
 				ctoken := ct.(string)
-				memprotectopts.MemProtect(nil, &ctoken)
+				if err := memprotectopts.MemProtect(nil, &ctoken); err != nil {
+					return nil, err
+				}
 				tokenEnvMap["ctokenptr"] = &ctoken
 			} else {
 				return nil, errors.New("Certification Vault token required.")
@@ -603,14 +624,18 @@ func TrcUpdate(ctx context.Context, req *logical.Request, data *framework.FieldD
 				logger.Println("Error: " + errors.New("Found empty hostname").Error())
 				return logical.ErrorResponse("Found empty hostname"), nil
 			}
-			hostRegion := coreopts.BuildOptions.GetRegion(hostName)
+			hostRegion := coreopts.BuildOptions.GetRegionByHost(hostName)
 
 			pluginConfig["env"] = req.Path
 			pluginConfig["vaddress"] = tokenEnvMap["caddress"].(string)
 			pluginConfig["tokenptr"] = tokenEnvMap["ctokenptr"]
 			pluginConfig["regions"] = []string{hostRegion}
+			tokenCache, err := cache.NewTokenCache("config_token_pluginany", eUtils.RefMap(pluginConfig, "tokenptr"), eUtils.RefMap(pluginConfig, "vaddress"))
+			if err != nil {
+				return nil, err
+			}
 			carrierDriverConfig, cMod, cVault, err := eUtils.InitVaultModForPlugin(pluginConfig,
-				cache.NewTokenCache("config_token_pluginany", eUtils.RefMap(pluginConfig, "tokenptr"), eUtils.RefMap(pluginConfig, "vaddress")),
+				tokenCache,
 				"config_token_pluginany", logger)
 			if err != nil {
 				logger.Println("Error: " + err.Error() + " - 1")
@@ -653,7 +678,9 @@ func TrcUpdate(ctx context.Context, req *logical.Request, data *framework.FieldD
 
 		if t, tokenOk := data.GetOk("token"); tokenOk {
 			token := t.(string)
-			memprotectopts.MemProtect(nil, &token)
+			if err := memprotectopts.MemProtect(nil, &token); err != nil {
+				return nil, err
+			}
 
 			tokenEnvMap["tokenptr"] = &token
 		} else {

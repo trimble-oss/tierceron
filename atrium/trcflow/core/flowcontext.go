@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/glycerine/bchan"
@@ -49,6 +50,7 @@ type TrcFlowContext struct {
 	PreviousFlowStateLock *sync.RWMutex
 	QueryLock             *sync.Mutex
 	Inserter              sql.RowInserter
+	LastRefreshed         string
 
 	Restart                 bool
 	Init                    bool
@@ -58,10 +60,23 @@ type TrcFlowContext struct {
 	ReadOnly                bool
 	DataFlowStatistic       FakeDFStat
 	FlowChatMsgReceiverChan *chan *tccore.ChatMsg // Channel for receiving flow messages
+	pullOnceMu              sync.Mutex            // Mutual exclusion between sync and async pull paths
+	persistenceMu           sync.Mutex            // Serializes background and explicit persistence
+	skipVaultWrites         bool
 	Logger                  *log.Logger
 }
 
 var _ flowcore.FlowContext = (*TrcFlowContext)(nil)
+
+func (tfContext *TrcFlowContext) IsBackingStoreReadOnly() bool {
+	return tfContext.ReadOnly
+}
+
+func (tfContext *TrcFlowContext) DisableBackingStoreWrites() {
+	tfContext.persistenceMu.Lock()
+	defer tfContext.persistenceMu.Unlock()
+	tfContext.skipVaultWrites = true
+}
 
 func (tfContext *TrcFlowContext) IsInit() bool {
 	return tfContext.Init
@@ -106,6 +121,27 @@ func (tfContext *TrcFlowContext) NotifyFlowComponentLoaded() {
 		// Notify flow context it's loaded.
 		tfContext.ContextNotifyChan <- true
 	}()
+}
+
+func (tfContext *TrcFlowContext) NotifyFlowComponentNeedsRestart() {
+	if tfContext.GetFlowStateState() != 3 {
+		tfContext.PushState("flowStateReceiver", tfContext.NewFlowStateUpdate("3", tfContext.GetFlowSyncMode()))
+	} else {
+		return
+	}
+	for {
+		if tfContext.GetFlowStateState() == 0 {
+			break
+		} else {
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	// When state is set to 0, set state to 1 to trigger reload.
+	if tfContext.GetFlowStateState() != 3 {
+		tfContext.FlowLoadedNotifyChan.Clear()
+		tfContext.PushState("flowStateReceiver", tfContext.NewFlowStateUpdate("1", tfContext.GetFlowSyncMode()))
+		tfContext.WaitFlowLoaded()
+	}
 }
 
 func (tfContext *TrcFlowContext) WaitFlowLoaded() {
@@ -175,6 +211,35 @@ func (tfContext *TrcFlowContext) SetFlowSyncMode(syncMode string) {
 	tfContext.FlowStateLock.Lock()
 	defer tfContext.FlowStateLock.Unlock()
 	tfContext.FlowState.SyncMode = syncMode
+}
+
+func (tfContext *TrcFlowContext) SetFlowSyncFilter(syncFilter string) {
+	tfContext.FlowStateLock.Lock()
+	defer tfContext.FlowStateLock.Unlock()
+	tfContext.FlowState.SyncFilter = syncFilter
+}
+
+func (tfContext *TrcFlowContext) GetPullOnceMu() *sync.Mutex {
+	return &tfContext.pullOnceMu
+}
+
+// GetPersistenceMu allows flow extensions to serialize explicit storage work
+// with background persistence without embedding storage schemas in the kernel.
+func (tfContext *TrcFlowContext) GetPersistenceMu() *sync.Mutex {
+	return &tfContext.persistenceMu
+}
+
+func (tfContext *TrcFlowContext) GetLastRefreshedTime() string {
+	tfContext.FlowStateLock.RLock()
+	defer tfContext.FlowStateLock.RUnlock()
+	return tfContext.LastRefreshed
+}
+
+func (tfContext *TrcFlowContext) SetLastRefreshedTime(lastRefreshed string) {
+	tfContext.FlowStateLock.Lock()
+	defer tfContext.FlowStateLock.Unlock()
+	tfContext.Logger.Printf("Setting last refreshed time to %s for flow %s\n", lastRefreshed, tfContext.FlowHeader.Name)
+	tfContext.LastRefreshed = lastRefreshed
 }
 
 func (tfContext *TrcFlowContext) GetFlowSource() string {

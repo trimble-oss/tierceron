@@ -3,6 +3,9 @@ You have found the installation folder for trc curator.  This is a trusted vault
 plugin utilized in the tierceron secure deployment services.  Carrier, working
 in tandem with trcsh will interact with a docker registry and either virtual machines or a kubernetes cluster in order to securely deploy services.
 
+The curator does not download entries certified as `trcshpluginservice`.
+Those entries are deployed by trcsh kernel rather than into the Vault plugins directory.
+
 # Prerequisites
 This assumes the existence of a vault with tokens.  You also must have installed the build dependencies under [GETTING_STARTED.MD](../../../GETTING_STARTED.MD#command-line-building-via-makefile). You'll need a root and unrestricted token install the curator.
 
