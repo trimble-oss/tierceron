@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -26,6 +28,8 @@ import (
 
 var EMPTY_STRING string = ""
 
+var ErrLatestAvailable = errors.New("could not read a surviving Vault version")
+
 // Set all paths that don't use environments to true
 var noEnvironments = map[string]bool{
 	"templates/": true,
@@ -42,12 +46,14 @@ type Modifier struct {
 	httpClient       *http.Client // Handle to http client.
 	client           *api.Client  // Client connected to vault
 	logical          *api.Logical // Logical used for read/write options
-	SecretDictionary *api.Secret  // Current Secret Dictionary Cache -- populated by mod.List("templates"
+	logger           *log.Logger
+	SecretDictionary *api.Secret // Current Secret Dictionary Cache -- populated by mod.List("templates"
 
 	Env             string // Environment (local/dev/QA; Initialized to secrets)
 	EnvBasis        string
 	Regions         []string // Supported regions
 	Version         string   // Version for data
+	LatestAvailable bool     // Try older KV versions on tombstoned latest extraction reads.
 	VersionFilter   []string // Used to filter vault paths
 	TemplatePath    string   // Path to template we are processing.
 	ProjectIndex    []string // Which projects are indexed.
@@ -69,8 +75,7 @@ var (
 	modifierCachLock sync.Mutex
 )
 
-// PreCheckEnvironment
-// Returns: env, parts, true if parts is path, false if part of file name, error
+// PreCheckEnvironment - returns: env, parts, true if parts is path, false if part of file name, error
 func PreCheckEnvironment(environment string) (string, string, bool, error) {
 	envParts := strings.Split(environment, ".")
 	if len(envParts) == 2 {
@@ -116,6 +121,11 @@ func NewModifierFromCoreConfig(coreConfig *coreconfig.CoreConfig, tokenName stri
 //
 //	Any errors generated in creating the client
 func NewModifier(insecure bool, tokenPtr *string, addressPtr *string, env string, regions []string, useCache bool, logger *log.Logger) (*Modifier, error) {
+	if memonly.IsMemonly() && tokenPtr != nil {
+		if err := memprotectopts.MemProtect(nil, tokenPtr); err != nil {
+			return nil, err
+		}
+	}
 	if addressPtr == nil || len(*addressPtr) == 0 {
 		addressPtr = new(string)
 		*addressPtr = "http://127.0.0.1:8020" // Default address
@@ -126,8 +136,10 @@ func NewModifier(insecure bool, tokenPtr *string, addressPtr *string, env string
 		checkoutModifier, err := cachedModifierHelper(env, *addressPtr)
 		if err == nil && checkoutModifier != nil {
 			checkoutModifier.Insecure = insecure
+			checkoutModifier.logger = logger
 			checkoutModifier.EnvBasis = env
 			checkoutModifier.Regions = regions
+			checkoutModifier.LatestAvailable = false
 			checkoutModifier.Version = ""               // Version for data
 			checkoutModifier.VersionFilter = []string{} // Used to filter vault paths
 			checkoutModifier.TemplatePath = ""          // Path to template we are processing.
@@ -167,10 +179,16 @@ func NewModifier(insecure bool, tokenPtr *string, addressPtr *string, env string
 	// Set access token and path for this modifier
 	if tokenPtr != nil {
 		modClient.SetToken(*tokenPtr)
+	} else if memonly.IsMemonly() {
+		token := modClient.Token()
+		if err := memprotectopts.MemProtect(nil, &token); err != nil {
+			return nil, err
+		}
+		modClient.SetToken(token)
 	}
 
 	// Return the modifier
-	newModifier := &Modifier{httpClient: httpClient, client: modClient, logical: modClient.Logical(), Env: "secret", EnvBasis: env, Regions: regions, Version: "", Insecure: insecure}
+	newModifier := &Modifier{httpClient: httpClient, client: modClient, logical: modClient.Logical(), logger: logger, Env: "secret", EnvBasis: env, Regions: regions, Version: "", Insecure: insecure}
 	return newModifier, nil
 }
 
@@ -236,7 +254,7 @@ func cleanCacheHelper(env string, addr string, limit uint64) {
 	modifierCachLock.Lock()
 	if modifierCache[fmt.Sprintf("%s+%s", env, addr)].modCount > 1 {
 	emptied:
-		for i := uint64(0); i < limit; i++ {
+		for range limit {
 			select {
 			case mod := <-modifierCache[fmt.Sprintf("%s+%s", env, addr)].modifierChan:
 				mod.Close()
@@ -321,7 +339,31 @@ func (m *Modifier) ValidateEnvironment(environment string, init bool, policySuff
 		desiredPolicy = "vault_pub_" + strings.ToLower(environment)
 	}
 
+	retries := 0
+
+	retryableLookupEOF := func(err error) bool {
+		if errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) {
+			return true
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return true
+		}
+		if errors.Is(err, io.EOF) {
+			return true
+		}
+		if urlErr, urlErrOk := err.(*url.Error); urlErrOk && urlErr.Unwrap() != nil && urlErr.Unwrap().Error() == "EOF" {
+			return true
+		}
+		return false
+	}
+
+retryLookupSelf:
 	secret, err := m.client.Auth().Token().LookupSelf()
+	if retryableLookupEOF(err) && retries < 3 {
+		retries = retries + 1
+		goto retryLookupSelf
+	}
 	if err != nil {
 		logger.Printf("LookupSelf Auth failure: %v\n", err)
 		if urlErr, urlErrOk := err.(*url.Error); urlErrOk {
@@ -353,6 +395,13 @@ func (m *Modifier) ValidateEnvironment(environment string, init bool, policySuff
 	}
 
 	return valid, desiredPolicy, nil
+}
+
+// ValidateToken - validates the current token using LookupSelf
+// @return error if token is invalid or expired, nil if valid
+func (m *Modifier) ValidateToken() error {
+	_, err := m.client.Auth().Token().LookupSelf()
+	return err
 }
 
 // Write - writes the key,value pairs in data to the vault
@@ -440,6 +489,11 @@ func (m *Modifier) getVersionSpecificRead(path string, fullPath string, versionM
 //	errors generated from reading
 func (m *Modifier) ReadData(path string) (map[string]any, error) {
 	bucket := path
+	traceCertify := m.logger != nil && memonly.IsMemonly() &&
+		path == "super-secrets/Index/TrcVault/trcplugin/trcsh.exe/Certify"
+	if traceCertify {
+		m.logger.Println("trcsh self-certification: reading Vault Certify record")
+	}
 	// Create full path
 	if len(m.SectionPath) > 0 && !strings.HasPrefix(path, "templates") && !strings.HasPrefix(path, "value-metrics") { // Template paths are not indexed -> values & super-secrets are
 		if strings.Contains(path, "values") {
@@ -464,9 +518,8 @@ retryVaultAccess:
 
 	// Add these variable declarations at the top of the function
 	var (
-		secret     *api.Secret
-		err        error
-		versionMap = make(map[string][]string)
+		secret *api.Secret
+		err    error
 	)
 
 	// Create a timeout context and channel for results
@@ -482,6 +535,7 @@ retryVaultAccess:
 	go func() {
 		var s *api.Secret
 		var e error
+		versionMap := make(map[string][]string) // Create new map per goroutine
 
 		s, e = m.getVersionSpecificRead(path, fullPath, versionMap)
 
@@ -506,11 +560,17 @@ retryVaultAccess:
 			// Got a result, process it
 			secret = result.s
 			err = result.e
+			if cancel != nil {
+				cancel()
+			}
 			goto processResult
 
 		case <-ctx.Done():
 			// Timeout occurred
 			timeoutRetry++
+			if cancel != nil {
+				cancel()
+			}
 			if timeoutRetry >= maxTimeoutRetries {
 				// Max retries exceeded, mark as stale and return error
 				m.Stale = true
@@ -518,15 +578,13 @@ retryVaultAccess:
 				err = fmt.Errorf("vault operation timed out after %d retries: %s", maxTimeoutRetries, fullPath)
 				goto processResult
 			}
-
-			// Create new context for retry
 			ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
 
 			// Launch a new attempt
 			go func() {
 				var s *api.Secret
 				var e error
+				versionMap := make(map[string][]string) // Create new map per goroutine
 
 				s, e = m.getVersionSpecificRead(path, fullPath, versionMap)
 
@@ -551,10 +609,17 @@ processResult:
 		}
 	}
 
+	if m.LatestAvailable && err == nil && (strings.HasPrefix(path, "super-secrets/") || strings.HasPrefix(path, "values/")) {
+		secret, err = m.readPastTombstone(fullPath, secret)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if secret == nil {
 		return nil, err
 	}
 	if data, ok := secret.Data["data"].(map[string]any); ok {
+		var addedTestedDate, addedArgosID bool
 		//
 		// TODO: Bad data cleanup.
 		// TODO: Hacking around missing lastTestedDate data.
@@ -563,6 +628,7 @@ processResult:
 			if testedDate == "" {
 				if metadata, ok := secret.Data["metadata"].(map[string]any); ok {
 					data["lastTestedDate"] = metadata["created_time"]
+					addedTestedDate = true
 				}
 			}
 		}
@@ -570,9 +636,10 @@ processResult:
 		if strings.Contains(fullPath, "argosId") {
 			if _, argosIDOk := data["argosId"]; !argosIDOk {
 				pathParts := strings.Split(fullPath, "/")
-				for i := 0; i < len(pathParts); i++ {
+				for i := range pathParts {
 					if pathParts[i] == "argosId" {
 						data["argosId"] = pathParts[i+1]
+						addedArgosID = true
 						break
 					}
 				}
@@ -580,14 +647,20 @@ processResult:
 			}
 		}
 		if memonly.IsMemonly() && !strings.HasPrefix(path, "templates") { // Don't lock templates
+			if traceCertify {
+				m.logger.Println("trcsh self-certification: Vault record decoded")
+			}
 			for dataKey, dataValues := range data {
 				if !buildopts.BuildOptions.CheckMemLock(bucket, dataKey) {
 					continue
 				}
 				if dataValuesSlice, isSlice := dataValues.([]any); isSlice {
-					for _, dataValues := range dataValuesSlice {
+					for i, dataValues := range dataValuesSlice {
 						if dataValueString, isString := dataValues.(string); isString {
-							memprotectopts.MemProtect(nil, &dataValueString)
+							if err := protectReadDataString(&dataValueString, false); err != nil {
+								return nil, err
+							}
+							dataValuesSlice[i] = dataValueString
 						} else if _, isBool := dataValues.(bool); isBool {
 							// memprotectopts.MemProtect(nil, &dataValueString)
 							// don't lock but accept bools.
@@ -605,7 +678,11 @@ processResult:
 						}
 					}
 				} else if dataValueString, isString := dataValues.(string); isString {
-					memprotectopts.MemProtect(nil, &dataValueString)
+					shared := dataKey == "lastTestedDate" && addedTestedDate || dataKey == "argosId" && addedArgosID
+					if err := protectReadDataString(&dataValueString, shared); err != nil {
+						return nil, err
+					}
+					data[dataKey] = dataValueString
 				} else if _, isBool := dataValues.(bool); isBool {
 					// memprotectopts.MemProtect(nil, &dataValueString)
 					// don't lock but accept bools.
@@ -629,10 +706,54 @@ processResult:
 		return data, err
 	}
 
-	if err == nil && secret != nil {
+	if err == nil {
 		return nil, nil // Handle deleted, but not destroyed data from vault.
 	}
 	return nil, errors.New("could not get data from vault response")
+}
+
+func (m *Modifier) readPastTombstone(fullPath string, secret *api.Secret) (*api.Secret, error) {
+	var requested int64
+	for secret != nil {
+		if secret.Data["data"] != nil {
+			return secret, nil
+		}
+		meta, _ := secret.Data["metadata"].(map[string]any)
+		destroyed, _ := meta["destroyed"].(bool)
+		deleted, _ := meta["deletion_time"].(string)
+		if !destroyed && deleted == "" {
+			if requested == 0 {
+				return secret, nil
+			}
+			break
+		}
+		number, _ := meta["version"].(json.Number)
+		version, err := number.Int64()
+		if err != nil || version < 1 || (requested != 0 && version != requested) {
+			return nil, fmt.Errorf("%w: invalid tombstone version at %s", ErrLatestAvailable, fullPath)
+		}
+		if version == 1 {
+			break
+		}
+		requested = version - 1
+		secret, err = m.logical.ReadWithData(fullPath, map[string][]string{"version": {strconv.FormatInt(requested, 10)}})
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrLatestAvailable, err)
+		}
+	}
+	if secret == nil && requested == 0 {
+		return nil, nil // The key itself does not exist.
+	}
+	return nil, fmt.Errorf("%w at %s", ErrLatestAvailable, fullPath)
+}
+
+func protectReadDataString(value *string, shared bool) error {
+	// Decoded one-byte strings can share Go runtime storage. Metadata and
+	// path-derived strings can also alias backing bytes we do not own.
+	if shared || len(*value) == 1 {
+		return memprotectopts.MemProtect(nil, value)
+	}
+	return memprotectopts.MemProtectMove(nil, value)
 }
 
 // ReadMapValue takes a valueMap, path, and a key and returns the corresponding value from the vault
@@ -643,9 +764,11 @@ func (m *Modifier) ReadMapValue(valueMap map[string]any, path string, key string
 			return value, nil
 		} else if stringer, ok := valueMap[key].(fmt.GoStringer); ok {
 			mapval := stringer.GoString()
-			memprotectopts.MemProtect(nil, &mapval)
+			if err := memprotectopts.MemProtect(nil, &mapval); err != nil {
+				return "", err
+			}
 			return mapval, nil
-		} else if stringer, ok := valueMap[key].((json.Number)); ok {
+		} else if stringer, ok := valueMap[key].(json.Number); ok {
 			return stringer.String(), nil
 		} else {
 			return EMPTY_STRING, fmt.Errorf("cannot convert value at %s to string", key)
@@ -860,7 +983,7 @@ func (m *Modifier) Exists(path string) bool {
 	}
 }
 
-// GetProjectServiceMap - returns a map of all projects with list of their available services.
+// GetProjectServicesMap - returns a map of all projects with list of their available services.
 func (m *Modifier) GetProjectServicesMap(logger *log.Logger) (map[string][]string, error) {
 	projectServiceMap := map[string][]string{}
 	projectData, err := m.List("templates", logger)
@@ -1007,39 +1130,39 @@ func (m *Modifier) GetVersionValues(mod *Modifier, wantCerts bool, enginePath st
 	return versionDataMap, nil
 }
 
-func (m *Modifier) recursivePathFinder(filePaths []string, versionDataMap map[string]map[string]any, logger *log.Logger) {
-	for _, filePath := range filePaths {
-		foundService := false
-		for _, service := range m.VersionFilter {
-			if strings.Contains(filePath, service) && !foundService {
-				foundService = true
-			}
-		}
+// func (m *Modifier) recursivePathFinder(filePaths []string, versionDataMap map[string]map[string]any, logger *log.Logger) {
+// 	for _, filePath := range filePaths {
+// 		foundService := false
+// 		for _, service := range m.VersionFilter {
+// 			if strings.Contains(filePath, service) && !foundService {
+// 				foundService = true
+// 			}
+// 		}
 
-		if !foundService {
-			continue
-		}
+// 		if !foundService {
+// 			continue
+// 		}
 
-		subFilePaths, err := m.getPaths(filePath, logger)
+// 		subFilePaths, err := m.getPaths(filePath, logger)
 
-		if len(subFilePaths) > 0 {
-			m.recursivePathFinder(subFilePaths, versionDataMap, logger)
-		}
+// 		if len(subFilePaths) > 0 {
+// 			m.recursivePathFinder(subFilePaths, versionDataMap, logger)
+// 		}
 
-		if err != nil {
-			logger.Println(err.Error())
-		}
+// 		if err != nil {
+// 			logger.Println(err.Error())
+// 		}
 
-		metadataValue, err := m.ReadVersionMetadata(filePath, logger)
-		if err != nil {
-			logger.Println(err.Error())
-		}
-		if len(metadataValue) == 0 {
-			continue
-		}
-		versionDataMap[filePath] = metadataValue
-	}
-}
+// 		metadataValue, err := m.ReadVersionMetadata(filePath, logger)
+// 		if err != nil {
+// 			logger.Println(err.Error())
+// 		}
+// 		if len(metadataValue) == 0 {
+// 			continue
+// 		}
+// 		versionDataMap[filePath] = metadataValue
+// 	}
+// }
 
 func (m *Modifier) getPaths(pathName string, logger *log.Logger) ([]string, error) {
 	secrets, err := m.List(pathName, logger)
@@ -1124,13 +1247,13 @@ func (m *Modifier) templateFileRecurse(pathName string, logger *log.Logger) ([]s
 	return subPathList, nil
 }
 
-func getPathEnd(path string) string {
-	strs := strings.Split(path, "/")
-	for strs[len(strs)-1] == "" {
-		strs = strs[:len(strs)-1]
-	}
-	return strs[len(strs)-1]
-}
+// func getPathEnd(path string) string {
+// 	strs := strings.Split(path, "/")
+// 	for strs[len(strs)-1] == "" {
+// 		strs = strs[:len(strs)-1]
+// 	}
+// 	return strs[len(strs)-1]
+// }
 
 func (m *Modifier) ListSubsection(sectionKey string, project string, indexName string, logger *log.Logger) ([]string, error) {
 	var indexes []string

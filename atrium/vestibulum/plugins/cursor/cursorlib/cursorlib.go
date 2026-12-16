@@ -69,7 +69,9 @@ func ParseCursorFields(e *logical.StorageEntry, cursorSecretData *map[string]any
 				logger.Printf("Parse Cursor field: %s %d\n", cursorField, eUtils.RefLength(secretFieldValuePtr))
 
 				if memonly.IsMemonly() {
-					memprotectopts.MemProtect(nil, secretFieldValuePtr)
+					if err := memprotectopts.MemProtect(nil, secretFieldValuePtr); err != nil {
+						return err
+					}
 				}
 				(*cursorSecretData)[tokenNameKey] = secretFieldValuePtr
 			} else {
@@ -210,16 +212,12 @@ func GetCursorPluginOpts(pluginName string, tlsProviderFunc func() (*tls.Config,
 			bkv.(*kv.PassthroughBackend).Paths[0].Callbacks[logical.ReadOperation] = readFunc
 			bkv.(*kv.PassthroughBackend).InitializeFunc = func(ctx context.Context, req *logical.InitializationRequest) error {
 				logger.Println("TrcCursorInitialize init begun.")
-				if memonly.IsMemonly() {
-					logger.Println("Unlocking everything.")
-					memprotectopts.MemUnprotectAll(nil)
-				}
 				queuedEnvironments := environments
 				if prod.IsProd() {
 					queuedEnvironments = environmentsProd
 				}
 
-				trcshDriverConfig, err := trcshbase.TrcshInitConfig(nil, queuedEnvironments[0], "", "", true, true, false, logger)
+				trcshDriverConfig, err := trcshbase.TrcshInitConfig(nil, queuedEnvironments[0], "", "", true, true, false, nil, false, logger)
 				eUtils.CheckError(&coreconfig.CoreConfig{
 					ExitOnFailure: true,
 					Log:           logger,
@@ -275,8 +273,6 @@ func GetCursorPluginOpts(pluginName string, tlsProviderFunc func() (*tls.Config,
 					}
 				}
 				logger.Println("Plugin config complete.")
-
-				cursoropts.BuildOptions.TapInit()
 
 				// Clean up tap
 				e := os.Remove(fmt.Sprintf("%strcsnap.sock", cursoropts.BuildOptions.GetCapPath()))
