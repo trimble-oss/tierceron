@@ -15,6 +15,7 @@ import (
 
 	tccore "github.com/trimble-oss/tierceron-core/v2/core"
 	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig"
+	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig/cache"
 	flowcore "github.com/trimble-oss/tierceron-core/v2/flow"
 	"github.com/trimble-oss/tierceron/buildopts"
 	"github.com/trimble-oss/tierceron/buildopts/coreopts"
@@ -42,23 +43,28 @@ func InitArgosyFleet(mod *kv.Modifier, project string, logger *log.Logger) (*tcc
 	aFleet.ChildNodes = make([]*tccore.TTDINode, 0)
 	idNameListData, serviceListErr := mod.List(fmt.Sprintf(PUBLIC_INDEX_BASIS_PATH, project), logger)
 	if serviceListErr != nil || idNameListData == nil {
-		return &aFleet, serviceListErr
+		return &aFleet, errors.New("no project was found for argosyFleet")
 	}
 
-	if serviceListErr != nil || idNameListData == nil {
-		return &aFleet, errors.New("no project was found for argosyFleet")
+	driverConfig := &config.DriverConfig{
+		CoreConfig: &coreconfig.CoreConfig{
+			ExitOnFailure: true,
+			Insecure:      mod.Insecure,
+			Log:           logger,
+			CertCache:     cache.NewCertCache(),
+		},
 	}
 
 	for _, idNameList := range idNameListData.Data {
 		for _, idName := range idNameList.([]any) {
 			idListData, idListErr := mod.List(fmt.Sprintf("super-secrets/Index/%s/tenantId", project), logger)
 			if idListErr != nil || idListData == nil {
+				if idListData == nil {
+					return &aFleet, errors.New("no argosID were found for argosyFleet")
+				}
 				return &aFleet, idListErr
 			}
 
-			if idListData == nil {
-				return &aFleet, errors.New("no argosID were found for argosyFleet")
-			}
 			idName = strings.Trim(idName.(string), "/")
 
 			if mod.Direct {
@@ -66,14 +72,6 @@ func InitArgosyFleet(mod *kv.Modifier, project string, logger *log.Logger) (*tcc
 				if readErr != nil {
 					return &aFleet, readErr
 				} else {
-					driverConfig := &config.DriverConfig{
-						CoreConfig: &coreconfig.CoreConfig{
-							ExitOnFailure: true,
-							Insecure:      mod.Insecure,
-							Log:           logger,
-						},
-					}
-
 					sourceDatabaseConnectionMap := map[string]any{
 						"dbsourceurl":      buildopts.BuildOptions.GetTrcDbUrl(data),
 						"dbsourceuser":     data["dbuser"],
@@ -226,7 +224,8 @@ func InitArgosyFleet(mod *kv.Modifier, project string, logger *log.Logger) (*tcc
 						HIVE_STAT_DFG_PATH,
 						project,
 						idName.(string),
-						id.(string))
+						id.(string),
+					)
 
 					serviceListData, serviceListErr := mod.List(statPath,
 						logger)
@@ -334,7 +333,7 @@ func DeliverStatistic(tfmContext *TrcFlowMachineContext,
 		mod.SectionPath = ""
 		region := getDfsRegion(tfmContext)
 		statMap["argosId"] = id
-		statMap["flowGroup"] = fmt.Sprintf("%s-%s-%d", dfStatDeliveryCtx.FlowGroup, region, tfmContext.KernelId)
+		statMap["flowGroup"] = fmt.Sprintf("%s-%s-%d", dfStatDeliveryCtx.FlowGroup, region, tfmContext.Id)
 		statPath := fmt.Sprintf(
 			HIVE_STAT_CODE_PATH,
 			indexPath,
@@ -342,7 +341,7 @@ func DeliverStatistic(tfmContext *TrcFlowMachineContext,
 			id,
 			dfStatDeliveryCtx.FlowGroup,
 			region,
-			tfmContext.KernelId,
+			tfmContext.Id,
 			dfStatDeliveryCtx.FlowName,
 			dfStatDeliveryCtx.StateCode,
 		)
@@ -374,7 +373,7 @@ func RetrieveFlowMachineStatistic(tfmContext *TrcFlowMachineContext, tfContext *
 	flowG = strings.TrimSuffix(flowG, "/")
 	region := getDfsRegion(tfmContext)
 	regionless := false
-	suffix := fmt.Sprintf("-%s-%d", region, tfmContext.KernelId)
+	suffix := fmt.Sprintf("-%s-%d", region, tfmContext.Id)
 	trimmedFlowG := strings.TrimSuffix(flowG, suffix)
 	if len(flowG) != len(trimmedFlowG) {
 		// If flowG ends with region, remove it to prevent a broken path
@@ -390,11 +389,12 @@ func RetrieveFlowMachineStatistic(tfmContext *TrcFlowMachineContext, tfContext *
 		id,
 		flowG,
 		region,
-		tfmContext.KernelId,
-		flowN)
+		tfmContext.Id,
+		flowN,
+	)
 	if regionless {
 		// Strip region from path...
-		statPath = strings.Replace(statPath, fmt.Sprintf("/%s-%s-%d/dataFlowName", flowG, region, tfmContext.KernelId), fmt.Sprintf("/%s/dataFlowName", flowG), 1)
+		statPath = strings.Replace(statPath, fmt.Sprintf("/%s-%s-%d/dataFlowName", flowG, region, tfmContext.Id), fmt.Sprintf("/%s/dataFlowName", flowG), 1)
 	}
 	return RetrieveStatistic(tfContext.GoMod, statPath, dfs, id, indexPath, idName, flowG, flowN, logger)
 }
@@ -409,7 +409,8 @@ func RetrieveStatistic(mod *kv.Modifier, statPath string, dfs *tccore.TTDINode, 
 			flowG,
 			getDfsRegion(nil),
 			"65534", // 65534 - nobodoy
-			flowN)
+			flowN,
+		)
 	}
 
 	listData, listErr := mod.List(statPath, logger)

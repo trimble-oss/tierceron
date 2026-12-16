@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	cmap "github.com/orcaman/concurrent-map/v2"
 	"github.com/pavlo-v-chernykh/keystore-go/v4"
 	"github.com/trimble-oss/tierceron-core/v2/trcshfs/trcshio"
 	"github.com/trimble-oss/tierceron/buildopts/coreopts"
@@ -25,7 +26,7 @@ type ResultData struct {
 }
 
 type ConfigContext struct {
-	ResultMap            map[string]*string
+	ResultMap            cmap.ConcurrentMap[string, *string]
 	EnvSlice             []string
 	ProjectSectionsSlice []string
 	ResultChannel        chan *ResultData
@@ -33,7 +34,6 @@ type ConfigContext struct {
 	DiffFileCount        int32
 	EnvLength            int
 	ConfigWg             sync.WaitGroup
-	Mutex                *sync.Mutex
 }
 
 func (cfgContext *ConfigContext) SetDiffFileCount(cnt int) {
@@ -58,6 +58,7 @@ type DriverConfig struct {
 	// Internal systems...
 	IsShellSubProcess bool // If subshell
 	IsDrone           bool // If running as drone
+	IsShellCommand    bool // If running from trcshcmd kernel plugin
 	ShellRunner       func(*DriverConfig, string, string)
 
 	FileFilter    []string // Which systems to operate on.
@@ -66,21 +67,22 @@ type DriverConfig struct {
 
 	SecretMode bool
 	// Tierceron source and destination I/O
-	StartDir          []string // Starting directory. possibly multiple
-	EndDir            string
-	SubOutputMemCache bool
-	ReadMemCache      bool
-	OutputMemCache    bool
-	MemFs             trcshio.MemoryFileSystem
-	CertPathOverrides map[string]string // certFileName -> certDest
+	StartDir            []string // Starting directory. possibly multiple
+	EndDir              string
+	SubOutputMemCache   bool
+	ReadMemCache        bool
+	OutputMemCache      bool
+	MemFs               trcshio.MemoryFileSystem
+	CertPathOverrides   map[string]string // certFileName -> certDest
+	OutputFileSystemDir string            // Optional: output to filesystem in addition to MemFs (KernelZ only)
 
 	// Config modes....
-	NoVault     bool //Working straight from seed files
+	NoVault     bool // Working straight from seed files
 	ZeroConfig  bool
 	GenAuth     bool
-	TrcShellRaw string   //Used for TrcShell
-	Trcxe       []string //Used for TRCXE
-	Trcxr       bool     //Used for TRCXR
+	TrcShellRaw string   // Used for TrcShell
+	Trcxe       []string // Used for TRCXE
+	Trcxr       bool     // Used for TRCXR
 
 	Clean  bool
 	Update func(*ConfigContext, *string, string)
@@ -88,6 +90,7 @@ type DriverConfig struct {
 	// KeyStore Output tooling
 	KeyStore         *keystore.KeyStore
 	KeystorePassword string
+	KeystoreService  string // Service name used to look up trustStorePassword from super-secrets.
 	WantKeystore     string // If provided and non nil, pem files will be put into a java compatible keystore.
 
 	// Diff tooling
@@ -106,7 +109,7 @@ type DriverConfig struct {
 	SubSectionValue string
 	ServiceFilter   []string // Which tables to use.
 
-	DeploymentConfig         map[string]any // For trcsh to indicate which deployment to work on
+	DeploymentConfig         *map[string]any // For trcsh to indicate which deployment to work on
 	DeploymentCtlMessageChan chan string
 }
 
@@ -148,7 +151,7 @@ func ConfigControl(ctx ProcessContext, configCtx *ConfigContext, driverConfig *D
 		}
 
 		projectFiles := []string{}
-		for projectFileName, _ := range projectFileNames {
+		for projectFileName := range projectFileNames {
 			if !strings.HasSuffix(projectFileName, ".DS_Store") {
 				projectFiles = append(projectFiles, projectFileName)
 			}
@@ -210,7 +213,7 @@ func ConfigControl(ctx ProcessContext, configCtx *ConfigContext, driverConfig *D
 		}
 
 		if len(driverConfig.VersionFilter) == 0 {
-			for projectFileName, _ := range projectFileNames {
+			for projectFileName := range projectFileNames {
 				for _, projectSection := range driverConfig.ProjectSections {
 					if !strings.HasSuffix(projectFileName, ".DS_Store") && projectFileName == projectSection {
 						driverConfig.VersionFilter = append(driverConfig.VersionFilter, projectFileName)

@@ -2,9 +2,11 @@ package system
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/hashicorp/vault/api"
+	"github.com/trimble-oss/tierceron-core/v2/buildopts/memonly"
 )
 
 // NewRoleOptions is used to create a new approle
@@ -143,6 +145,12 @@ func (v *Vault) GetSecretID(roleName string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if memonly.IsMemonly() {
+		if response == nil || response.Body == nil {
+			return "", errors.New("missing AppRole secret ID response body")
+		}
+		return readLockedCredential(response.Body, "data", "secret_id")
+	}
 
 	var jsonData map[string]any
 	if err = response.DecodeJSON(&jsonData); err != nil {
@@ -180,8 +188,12 @@ func (v *Vault) GetListApproles() (string, error) {
 	return "", fmt.Errorf("error parsing resonse for key 'data'")
 }
 
-// AppRoleLogin tries logging into the vault using app role and returns a client token on success
+// AppRoleLogin logs into Vault with an AppRole. In memonly builds it encodes
+// the request and parses successful responses in locked application buffers.
 func (v *Vault) AppRoleLogin(roleID string, secretID string) (*string, error) {
+	if memonly.IsMemonly() {
+		return v.lockedAppRoleLogin(roleID, secretID)
+	}
 	r := v.client.NewRequest("POST", "/v1/auth/approle/login")
 
 	payload := map[string]any{

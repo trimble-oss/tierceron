@@ -4,18 +4,21 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	cmap "github.com/orcaman/concurrent-map/v2"
+	"github.com/trimble-oss/tierceron-core/v2/buildopts/kernelopts"
 	"github.com/trimble-oss/tierceron-core/v2/buildopts/memonly"
-	"github.com/trimble-oss/tierceron-core/v2/buildopts/memprotectopts"
 	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig"
 	"github.com/trimble-oss/tierceron/buildopts/coreopts"
-	"github.com/trimble-oss/tierceron/buildopts/kernelopts"
+	"github.com/trimble-oss/tierceron/buildopts/memprotectopts"
 	vcutils "github.com/trimble-oss/tierceron/pkg/cli/trcconfigbase/utils"
 	"github.com/trimble-oss/tierceron/pkg/utils"
 	eUtils "github.com/trimble-oss/tierceron/pkg/utils"
@@ -24,14 +27,15 @@ import (
 	"github.com/google/go-cmp/cmp"
 )
 
+var outWriter io.Writer = os.Stderr
+
 func messenger(configCtx *config.ConfigContext, inData *string, inPath string) {
 	var data config.ResultData
 	data.InData = inData
 	data.InPath = inPath
 	inPathSplit := strings.Split(inPath, "||.")
-	configCtx.Mutex.Lock()
-	_, present := configCtx.ResultMap["filesys||."+inPathSplit[1]]
-	configCtx.Mutex.Unlock()
+	_, present := configCtx.ResultMap.Get("filesys||." + inPathSplit[1])
+	// If data is filesys - skip fileSys loop
 	// If data is filesys - skip fileSys loop
 	if strings.Contains(inPath, "filesys") {
 		goto skipSwitch
@@ -42,7 +46,7 @@ func messenger(configCtx *config.ConfigContext, inData *string, inPath string) {
 		path, err := os.Getwd()
 		fileData, err1 := os.ReadFile(filepath.FromSlash(path + inPathSplit[1]))
 		if err != nil || err1 != nil {
-			fmt.Fprintln(os.Stderr, "Error reading file: "+inPathSplit[1])
+			fmt.Fprintln(outWriter, "Error reading file: "+inPathSplit[1])
 			return
 		}
 		dataStr := string(fileData)
@@ -59,9 +63,7 @@ func receiver(configCtx *config.ConfigContext) {
 			return
 		}
 		if data != nil && data.InData != nil && data.InPath != "" {
-			configCtx.Mutex.Lock()
-			configCtx.ResultMap[data.InPath] = data.InData
-			configCtx.Mutex.Unlock()
+			configCtx.ResultMap.Set(data.InPath, data.InData)
 		}
 	}
 }
@@ -71,7 +73,7 @@ var STARTDIR_DEFAULT string
 var ENDDIR_DEFAULT = "."
 
 func PrintVersion() {
-	fmt.Fprintln(os.Stderr, "Version: "+"1.33")
+	fmt.Fprintln(outWriter, "Version: "+"1.33")
 }
 
 func CommonMain(envDefaultPtr *string,
@@ -83,17 +85,18 @@ func CommonMain(envDefaultPtr *string,
 	driverConfig *config.DriverConfig,
 ) error {
 	if memonly.IsMemonly() {
-		memprotectopts.MemProtectInit(nil)
+		if err := memprotectopts.MemProtectInit(nil); err != nil {
+			return err
+		}
 	}
 	STARTDIR_DEFAULT = coreopts.BuildOptions.GetFolderPrefix(nil) + "_templates"
 
 	configCtx := &config.ConfigContext{
-		ResultMap:     make(map[string]*string),
+		ResultMap:     cmap.New[*string](),
 		EnvSlice:      make([]string, 0),
 		ResultChannel: make(chan *config.ResultData, 5),
 		FileSysIndex:  -1,
 		ConfigWg:      sync.WaitGroup{},
-		Mutex:         &sync.Mutex{},
 	}
 	var envPtr *string = nil
 	var tokenPtr *string = nil
@@ -103,10 +106,19 @@ func CommonMain(envDefaultPtr *string,
 		if driverConfig == nil || driverConfig.CoreConfig == nil || !driverConfig.CoreConfig.IsEditor {
 			PrintVersion() // For trcsh
 		}
-		flagset = flag.NewFlagSet(argLines[0], flag.ExitOnError)
+		// Use ContinueOnError in shell/kernelz mode to avoid exiting, otherwise ExitOnError
+		errorHandling := flag.ExitOnError
+		if driverConfig != nil && (driverConfig.IsShellCommand || (kernelopts.BuildOptions != nil && kernelopts.BuildOptions.IsKernelZ())) {
+			errorHandling = flag.ContinueOnError
+		}
+		flagset = flag.NewFlagSet(argLines[0], errorHandling)
 		flagset.Usage = func() {
 			fmt.Fprintf(flagset.Output(), "Usage of %s:\n", argLines[0])
 			flagset.PrintDefaults()
+			// Add -ofs option to help when building for trcshz
+			if kernelopts.BuildOptions != nil && kernelopts.BuildOptions.IsKernelZ() {
+				fmt.Fprintf(flagset.Output(), "  -ofs\n\t\tOpen file selector to choose output directory (trcshz only)\n")
+			}
 		}
 
 		envPtr = flagset.String("env", "", "Environment to configure")
@@ -122,8 +134,10 @@ func CommonMain(envDefaultPtr *string,
 	}
 	startDirPtr := flagset.String("startDir", STARTDIR_DEFAULT, "Template directory")
 	endDirPtr := flagset.String("endDir", ENDDIR_DEFAULT, "Directory to put configured templates into")
+	outputDirPtr := flagset.String("outputDir", "", "Output directory for file system (specify to enable file system output)")
 	secretMode := flagset.Bool("secretMode", true, "Only override secret values in templates?")
 	servicesWanted := flagset.String("servicesWanted", "", "Services to pull template values for, in the form 'service1,service2' (defaults to all services)")
+	swPtr := flagset.String("sw", "", "Alias for -servicesWanted")
 	wantCertsPtr := flagset.Bool("certs", false, "Pull certificates into directory specified by endDirPtr")
 	certDestPathPtr := flagset.String("certDestPath", "", "Override templated cert destination paths. Format of tmplFileName:certDirPath/file.pfx")
 	keyStorePtr := flagset.String("keystore", "", "Put certificates into this keystore file.")
@@ -146,18 +160,52 @@ func CommonMain(envDefaultPtr *string,
 		isDrone = driverConfig.IsDrone
 	}
 
+	// If running from trcshcmd (IsShellCommand), redirect output to io/STDIO in memfs
+	if driverConfig != nil && driverConfig.IsShellCommand && driverConfig.MemFs != nil {
+		var stdioFile io.ReadWriteCloser
+		var err error
+		// Check if io directory exists
+		if _, statErr := driverConfig.MemFs.Stat("io"); statErr == nil {
+			// Directory exists, open file for read-write with append
+			stdioFile, err = driverConfig.MemFs.OpenFile("io/STDIO", os.O_RDWR|os.O_APPEND|os.O_CREATE, 0o644)
+		} else {
+			// Directory doesn't exist, use WriteToMemFile to create it
+			emptyData := []byte{}
+			driverConfig.MemFs.WriteToMemFile(driverConfig.CoreConfig, &emptyData, "io/STDIO")
+			stdioFile, err = driverConfig.MemFs.OpenFile("io/STDIO", os.O_RDWR|os.O_APPEND|os.O_CREATE, 0o644)
+		}
+		if err == nil {
+			outWriter = stdioFile
+			defer stdioFile.Close()
+			// Redirect flagset output to the same writer for help messages
+			flagset.SetOutput(outWriter)
+		}
+	}
+
 	if driverConfig == nil || !isShell {
 		args := argLines[1:]
-		for i := 0; i < len(args); i++ {
+		for i := range args {
 			s := args[i]
 			if s[0] != '-' {
-				fmt.Fprintln(os.Stderr, "Wrong flag syntax: ", s)
+				fmt.Fprintln(outWriter, "Wrong flag syntax: ", s)
 				return fmt.Errorf("wrong flag syntax: %s", s)
 			}
 		}
 		diffPtr = flagset.Bool("diff", false, "Diff files")
 		versionInfoPtr = flagset.Bool("versions", false, "Version information about values")
-		flagset.Parse(argLines[1:])
+		parseErr := flagset.Parse(argLines[1:])
+		// If help flag was used, print usage and return early
+		if parseErr == flag.ErrHelp {
+			flagset.Usage()
+			return nil
+		}
+		if parseErr != nil {
+			return parseErr
+		}
+		// Handle -sw override for -servicesWanted
+		if len(*swPtr) > 0 {
+			*servicesWanted = *swPtr
+		}
 	} else {
 		versionInfo := false
 		versionInfoPtr = &versionInfo
@@ -165,7 +213,10 @@ func CommonMain(envDefaultPtr *string,
 		diffPtr = &diff
 		// TODO: rework to support standard arg parsing...
 		for _, args := range argLines {
-			if args == "-certs" {
+			if args == "-h" || args == "-help" || args == "--help" {
+				flagset.Usage()
+				return nil
+			} else if args == "-certs" {
 				driverConfig.CoreConfig.WantCerts = true
 			} else if strings.HasPrefix(args, "-keystore") {
 				storeArgs := strings.Split(args, "=")
@@ -182,6 +233,11 @@ func CommonMain(envDefaultPtr *string,
 				if len(servicesWantedArg) > 1 {
 					*servicesWanted = servicesWantedArg[1]
 				}
+			} else if strings.HasPrefix(args, "-sw") {
+				swArg := strings.Split(args, "=")
+				if len(swArg) > 1 {
+					*swPtr = swArg[1]
+				}
 			} else if strings.HasPrefix(args, "-certDestPath") {
 				certDestPath := strings.Split(args, "=")
 				if len(certDestPath) > 1 {
@@ -196,23 +252,47 @@ func CommonMain(envDefaultPtr *string,
 					}
 					*envPtr = envArgs[1]
 				}
+			} else if strings.HasPrefix(args, "-outputDir") {
+				outputDirArg := strings.Split(args, "=")
+				if len(outputDirArg) > 1 {
+					*outputDirPtr = outputDirArg[1]
+				}
 			}
 		}
 		flagset.Parse(nil)
+		// Handle -sw override for -servicesWanted in shell mode
+		if len(*swPtr) > 0 {
+			*servicesWanted = *swPtr
+		}
 		if driverConfig.CoreConfig.WantCerts {
 			*wantCertsPtr = true
 		}
 	}
+	if eUtils.HasInvalidAddrFlag(flagset) {
+		return nil
+	}
+
 	if eUtils.RefLength(addrPtr) > 0 {
-		driverConfig.CoreConfig.TokenCache.SetVaultAddress(addrPtr)
+		if err := driverConfig.CoreConfig.TokenCache.SetVaultAddress(addrPtr); err != nil {
+			return err
+		}
 	}
 
 	if envPtr == nil || len(*envPtr) == 0 || strings.HasPrefix(*envPtr, "$") {
 		envPtr = envDefaultPtr
 	}
+
+	// Flatten environment for certs - cannot have different certs per env-x instance
+	// This applies to both shell and non-shell paths
+	if ((wantCertsPtr != nil && *wantCertsPtr) ||
+		(driverConfig != nil && driverConfig.CoreConfig != nil && driverConfig.CoreConfig.WantCerts)) &&
+		envPtr != nil && len(*envPtr) > 0 {
+		*envPtr = eUtils.GetEnvBasis(*envPtr)
+	}
+
 	if !isShell && !kernelopts.BuildOptions.IsKernel() && !isDrone {
 		if _, err := os.Stat(*startDirPtr); os.IsNotExist(err) {
-			fmt.Fprintln(os.Stderr, "Missing required template folder: "+*startDirPtr)
+			fmt.Fprintln(outWriter, "Missing required template folder: "+*startDirPtr)
 			return fmt.Errorf("missing required template folder: %s", *startDirPtr)
 		}
 	}
@@ -222,7 +302,7 @@ func CommonMain(envDefaultPtr *string,
 	}
 
 	if strings.Contains(*envPtr, "*") {
-		fmt.Fprintln(os.Stderr, "* is not available as an environment suffix.")
+		fmt.Fprintln(outWriter, "* is not available as an environment suffix.")
 		return errors.New("* is not available as an environment suffix")
 	}
 
@@ -238,16 +318,23 @@ func CommonMain(envDefaultPtr *string,
 			// Bad inputs... use default.
 			driverConfigBase.StartDir = append([]string{}, *startDirPtr)
 		}
+
+		// Handle -outputDir flag if set
+		if outputDirPtr != nil && len(*outputDirPtr) > 0 {
+			driverConfigBase.OutputFileSystemDir = *outputDirPtr
+			fmt.Fprintf(outWriter, "Will output files to: %s\n", *outputDirPtr)
+		}
+
 		*insecurePtr = driverConfigBase.CoreConfig.Insecure
 		currentRoleEntityPtr = driverConfigBase.CoreConfig.CurrentRoleEntityPtr
 		if driverConfigBase.FileFilter != nil {
-			fileFilterPtr = &(driverConfigBase.FileFilter[0])
+			fileFilterPtr = &driverConfigBase.FileFilter[0]
 		}
 
 		if driverConfigBase.CoreConfig.Log == nil {
 			f, err := os.OpenFile(*logFilePtr, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
 			if err != nil {
-				fmt.Fprintln(os.Stderr, "Error creating log file: "+*logFilePtr)
+				fmt.Fprintln(outWriter, "Error creating log file: "+*logFilePtr)
 				return errors.New("Error creating log file: " + *logFilePtr)
 			}
 			logger := log.New(f, "["+coreopts.BuildOptions.GetFolderPrefix(nil)+"config]", log.LstdFlags)
@@ -257,14 +344,13 @@ func CommonMain(envDefaultPtr *string,
 			driverConfigBase.EndDir = *endDirPtr
 			driverConfigBase.ZeroConfig = *zcPtr
 			driverConfigBase.NoVault = *noVaultPtr
+		} else {
+			// Inherited logger from parent (e.g., trcsh), just log that we're starting
+			driverConfigBase.CoreConfig.Log.Printf("trcconfig starting with env=%s\n", driverConfigBase.CoreConfig.Env)
 		}
 	} else {
 		f, err := os.OpenFile(*logFilePtr, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
 		logger := log.New(f, "["+coreopts.BuildOptions.GetFolderPrefix(nil)+"config]", log.LstdFlags)
-		if *wantCertsPtr {
-			// Cannot have different certs per env-x instance.  Use basis.
-			*envPtr = eUtils.GetEnvBasis(*envPtr)
-		}
 		driverConfigBase = &config.DriverConfig{
 			CoreConfig: &coreconfig.CoreConfig{
 				Env:                 *envPtr,
@@ -284,7 +370,11 @@ func CommonMain(envDefaultPtr *string,
 			tokenName := fmt.Sprintf("config_token_%s", eUtils.GetEnvBasis(driverConfig.CoreConfig.Env))
 			tokenNamePtr = &tokenName
 		}
-		driverConfigBase.CoreConfig.TokenCache.AddToken(*tokenNamePtr, tokenPtr)
+		if eUtils.RefLength(tokenPtr) > 0 {
+			if err := driverConfigBase.CoreConfig.TokenCache.AddToken(*tokenNamePtr, tokenPtr); err != nil {
+				return err
+			}
+		}
 		driverConfig.CoreConfig.CurrentTokenNamePtr = tokenNamePtr
 
 		currentRoleEntityPtr = new(string)
@@ -292,19 +382,19 @@ func CommonMain(envDefaultPtr *string,
 
 	// Dont allow these combinations of flags
 	if *templateInfoPtr && *diffPtr {
-		fmt.Fprintln(os.Stderr, "Cannot use -diff flag and -templateInfo flag together")
+		fmt.Fprintln(outWriter, "Cannot use -diff flag and -templateInfo flag together")
 		return errors.New("cannot use -diff flag and -templateInfo flag together")
 	} else if *versionInfoPtr && *diffPtr {
-		fmt.Fprintln(os.Stderr, "Cannot use -diff flag and -versionInfo flag together")
+		fmt.Fprintln(outWriter, "Cannot use -diff flag and -versionInfo flag together")
 		return errors.New("cannot use -diff flag and -versionInfo flag together")
 	} else if *wantCertsPtr && *diffPtr {
-		fmt.Fprintln(os.Stderr, "Cannot use -diff flag and -certs flag together")
+		fmt.Fprintln(outWriter, "Cannot use -diff flag and -certs flag together")
 		return errors.New("cannot use -diff flag and -certs flag together")
 	} else if *certDestPathPtr != "" && !*wantCertsPtr {
-		fmt.Fprintln(os.Stderr, "Cannot use -certDestPath flag without including -certs flag")
+		fmt.Fprintln(outWriter, "Cannot use -certDestPath flag without including -certs flag")
 		return errors.New("Cannot use -certDestPath flag without including -certs flag")
 	} else if *versionInfoPtr && *templateInfoPtr {
-		fmt.Fprintln(os.Stderr, "Cannot use -templateInfo flag and -versionInfo flag together")
+		fmt.Fprintln(outWriter, "Cannot use -templateInfo flag and -versionInfo flag together")
 		return errors.New("cannot use -templateInfo flag and -versionInfo flag together")
 	} else if *diffPtr {
 		if strings.ContainsAny(*envPtr, ",") { // Multiple environments
@@ -312,12 +402,12 @@ func CommonMain(envDefaultPtr *string,
 			configCtx.EnvSlice = strings.Split(*envPtr, ",")
 			configCtx.EnvLength = len(configCtx.EnvSlice)
 			if len(configCtx.EnvSlice) > 4 {
-				fmt.Fprintln(os.Stderr, "Unsupported number of environments - Maximum: 4")
+				fmt.Fprintln(outWriter, "Unsupported number of environments - Maximum: 4")
 				return errors.New("unsupported number of environments - Maximum: 4")
 			}
 			for i, env := range configCtx.EnvSlice {
 				if env == "local" {
-					fmt.Fprintln(os.Stderr, "Unsupported env: local not available with diff flag")
+					fmt.Fprintln(outWriter, "Unsupported env: local not available with diff flag")
 					return errors.New("unsupported env: local not available with diff flag")
 				}
 				if !strings.Contains(env, "_") && env != "filesys" {
@@ -331,16 +421,16 @@ func CommonMain(envDefaultPtr *string,
 				}
 			}
 		} else {
-			fmt.Fprintln(os.Stderr, "Incorrect format for diff: -env=env1,env2,...")
+			fmt.Fprintln(outWriter, "Incorrect format for diff: -env=env1,env2,...")
 			return errors.New("incorrect format for diff: -env=env1,env2")
 		}
 	} else {
 		if strings.ContainsAny(*envPtr, ",") {
-			fmt.Fprintln(os.Stderr, "-diff flag is required for multiple environments - env: -env=env1,env2,...")
+			fmt.Fprintln(outWriter, "-diff flag is required for multiple environments - env: -env=env1,env2,...")
 			return errors.New("-diff flag is required for multiple environments - env: -env=env1,env2")
 		}
 		if strings.Contains(*envPtr, "filesys") {
-			fmt.Fprintln(os.Stderr, "Unsupported env: filesys only available with diff flag")
+			fmt.Fprintln(outWriter, "Unsupported env: filesys only available with diff flag")
 			return errors.New("unsupported env: filesys only available with diff flag")
 		}
 		envVersion := strings.Split(*envPtr, "_") // Break apart env+version for token
@@ -348,6 +438,8 @@ func CommonMain(envDefaultPtr *string,
 
 		if !*noVaultPtr {
 			wantedTokenName := fmt.Sprintf("config_token_%s", eUtils.GetEnvBasis(driverConfigBase.CoreConfig.Env))
+			roleEntity := "bamboo"
+			currentRoleEntityPtr = &roleEntity
 			autoErr := eUtils.AutoAuth(driverConfigBase,
 				&wantedTokenName,
 				&tokenPtr,
@@ -361,7 +453,7 @@ func CommonMain(envDefaultPtr *string,
 				} else {
 					driverConfigBase.CoreConfig.Log.Printf("auth error: %s", autoErr)
 				}
-				fmt.Fprintln(os.Stderr, "Missing auth components.")
+				fmt.Fprintln(outWriter, "Missing auth components.")
 				return errors.New("missing auth components")
 			}
 			if *pingPtr {
@@ -370,16 +462,20 @@ func CommonMain(envDefaultPtr *string,
 		} else {
 			token := "novault"
 			if utils.RefLength(addrPtr) == 0 {
-				eUtils.ReadAuthParts(driverConfigBase, false)
+				if _, _, err := eUtils.ReadAuthParts(driverConfigBase, false); err != nil {
+					return err
+				}
 			}
 			driverConfigBase.CoreConfig.TokenCache.VaultAddressPtr = addrPtr
-			driverConfigBase.CoreConfig.TokenCache.AddToken(fmt.Sprintf("config_token_%s", *envPtr), &token)
+			if err := driverConfigBase.CoreConfig.TokenCache.AddToken(fmt.Sprintf("config_token_%s", *envPtr), &token); err != nil {
+				return err
+			}
 		}
 
 		if len(envVersion) >= 2 { // Put back env+version together
 			*envPtr = envVersion[0] + "_" + envVersion[1]
 			if envVersion[1] == "" {
-				fmt.Fprintln(os.Stderr, "Must declare desired version number after '_' : -env=env1_ver1")
+				fmt.Fprintln(outWriter, "Must declare desired version number after '_' : -env=env1_ver1")
 				return errors.New("must declare desired version number after '_' : -env=env1_ver1")
 			}
 		} else {
@@ -397,14 +493,14 @@ func CommonMain(envDefaultPtr *string,
 				Reset = ""
 				Yellow = ""
 			}
-			fmt.Fprintln(os.Stderr, Yellow+"Specified versioning not available, using "+envVersion[0]+" as environment"+Reset)
+			fmt.Fprintln(outWriter, Yellow+"Specified versioning not available, using "+envVersion[0]+" as environment"+Reset)
 		}
 	}
 
 	if len(configCtx.EnvSlice) > 1 {
 		removeDuplicateValuesSlice := eUtils.RemoveDuplicateValues(configCtx.EnvSlice)
 		if !cmp.Equal(configCtx.EnvSlice, removeDuplicateValuesSlice) {
-			fmt.Fprintln(os.Stderr, "There is a duplicate environment in the -env flag")
+			fmt.Fprintln(outWriter, "There is a duplicate environment in the -env flag")
 			return errors.New("there is a duplicate environment in the -env flag")
 		}
 	}
@@ -413,7 +509,7 @@ func CommonMain(envDefaultPtr *string,
 		if len(*envPtr) >= 5 && (*envPtr)[:5] == "local" {
 			var err error
 			*envPtr, err = eUtils.LoginToLocal()
-			fmt.Fprintln(os.Stderr, *envPtr)
+			fmt.Fprintln(outWriter, *envPtr)
 			if err != nil {
 				return err
 			}
@@ -425,14 +521,11 @@ func CommonMain(envDefaultPtr *string,
 	if strings.HasPrefix(*envPtr, "staging") || strings.HasPrefix(*envPtr, "prod") || strings.HasPrefix(*envPtr, "dev") {
 		supportedRegions := eUtils.GetSupportedProdRegions()
 		if regionPtr != nil && *regionPtr != "" {
-			for _, supportedRegion := range supportedRegions {
-				if *regionPtr == supportedRegion {
-					regions = append(regions, *regionPtr)
-					break
-				}
+			if slices.Contains(supportedRegions, *regionPtr) {
+				regions = append(regions, *regionPtr)
 			}
 			if len(regions) == 0 {
-				fmt.Fprintln(os.Stderr, "Unsupported region: "+*regionPtr)
+				fmt.Fprintln(outWriter, "Unsupported region: "+*regionPtr)
 				return fmt.Errorf("unsupported region: %s", *regionPtr)
 			}
 		}
@@ -445,18 +538,25 @@ func CommonMain(envDefaultPtr *string,
 		fileFilterSlice[0] = *fileFilterPtr
 	}
 
+	selectedServicesWanted := driverConfigBase.ServicesWanted
+	if *wantCertsPtr {
+		selectedServicesWanted = nil
+	} else if *servicesWanted != "" {
+		selectedServicesWanted = strings.Split(*servicesWanted, ",")
+	}
+
 	certOverrides := make(map[string]string, strings.Count(*certDestPathPtr, ",")+1)
 	if *certDestPathPtr != "" {
-		for _, rebind := range strings.Split(*certDestPathPtr, ",") {
+		for rebind := range strings.SplitSeq(*certDestPathPtr, ",") {
 			split := strings.Split(rebind, ":")
 			if len(split) != 2 {
-				fmt.Fprintln(os.Stderr, "Incorrect format for certDestPath: "+rebind)
-				return fmt.Errorf("Incorrect format for certDestPath: " + rebind)
+				fmt.Fprintln(outWriter, "Incorrect format for certDestPath: "+rebind)
+				return fmt.Errorf("Incorrect format for certDestPath: %s", rebind)
 			}
 			certFileName, certFileDest := split[0], split[1]
 			if split[0] == "" || split[1] == "" {
-				fmt.Fprintln(os.Stderr, "Incorrect format for certDestPath: "+rebind)
-				return fmt.Errorf("Incorrect format for certDestPath: " + rebind)
+				fmt.Fprintln(outWriter, "Incorrect format for certDestPath: "+rebind)
+				return fmt.Errorf("Incorrect format for certDestPath: %s", rebind)
 			}
 			certOverrides[certFileName] = certFileDest
 		}
@@ -465,14 +565,15 @@ func CommonMain(envDefaultPtr *string,
 	// channel receiver
 	go receiver(configCtx)
 	if *diffPtr && !driverConfigBase.CoreConfig.IsShell {
-		configSlice := make([]config.DriverConfig, 0, len(configCtx.EnvSlice)-1)
 		for _, env := range configCtx.EnvSlice {
 			envVersion := eUtils.SplitEnv(env)
 			*envPtr = envVersion[0]
+			envTokenName := fmt.Sprintf("config_token_%s", eUtils.GetEnvBasis(*envPtr))
+			var envTokenPtr *string
 			if !*noVaultPtr {
-				autoErr := eUtils.AutoAuth(driverConfigBase, tokenNamePtr, &tokenPtr, envPtr, envCtxPtr, currentRoleEntityPtr, *pingPtr)
+				autoErr := eUtils.AutoAuth(driverConfigBase, &envTokenName, &envTokenPtr, envPtr, envCtxPtr, currentRoleEntityPtr, *pingPtr)
 				if autoErr != nil {
-					fmt.Fprintln(os.Stderr, "Missing auth components.")
+					fmt.Fprintln(outWriter, "Missing auth components.")
 					return errors.New("missing auth components")
 				}
 				if *pingPtr {
@@ -480,17 +581,23 @@ func CommonMain(envDefaultPtr *string,
 				}
 			} else {
 				token := "novault"
-				driverConfigBase.CoreConfig.TokenCache.AddToken(fmt.Sprintf("config_token_%s", *envPtr), &token)
+				if err := driverConfigBase.CoreConfig.TokenCache.AddToken(fmt.Sprintf("config_token_%s", *envPtr), &token); err != nil {
+					return err
+				}
 			}
 			if len(envVersion) >= 2 { // Put back env+version together
 				*envPtr = envVersion[0] + "_" + envVersion[1]
 				if envVersion[1] == "" {
-					fmt.Fprintln(os.Stderr, "Must declare desired version number after '_' : -env=env1_ver1,env2_ver2")
+					fmt.Fprintln(outWriter, "Must declare desired version number after '_' : -env=env1_ver1,env2_ver2")
 					return errors.New("must declare desired version number after '_' : -env=env1_ver1,env2_ver2")
 				}
 			} else {
 				*envPtr = envVersion[0] + "_0"
 			}
+
+			envStartDir := append([]string{}, driverConfigBase.StartDir...)
+			envServicesWanted := append([]string{}, selectedServicesWanted...)
+			envFileFilter := append([]string{}, fileFilterSlice...)
 
 			driverConfig := config.DriverConfig{
 				CoreConfig: &coreconfig.CoreConfig{
@@ -505,33 +612,35 @@ func CommonMain(envDefaultPtr *string,
 					ExitOnFailure:       driverConfigBase.CoreConfig.ExitOnFailure,
 					Log:                 driverConfigBase.CoreConfig.Log,
 				},
-				IsShellSubProcess: driverConfigBase.IsShellSubProcess,
-				SecretMode:        *secretMode,
-				ServicesWanted:    driverConfigBase.ServicesWanted,
-				StartDir:          driverConfigBase.StartDir,
-				EndDir:            driverConfigBase.EndDir,
-				WantKeystore:      *keyStorePtr,
-				ZeroConfig:        *zcPtr,
-				GenAuth:           false,
-				ReadMemCache:      driverConfigBase.ReadMemCache,
-				SubOutputMemCache: driverConfigBase.SubOutputMemCache,
-				OutputMemCache:    driverConfigBase.OutputMemCache,
-				MemFs:             driverConfigBase.MemFs,
-				CertPathOverrides: certOverrides,
-				Diff:              *diffPtr,
-				Update:            messenger,
-				FileFilter:        fileFilterSlice,
+				IsShellSubProcess:   driverConfigBase.IsShellSubProcess,
+				SecretMode:          *secretMode,
+				ServicesWanted:      envServicesWanted,
+				StartDir:            envStartDir,
+				EndDir:              driverConfigBase.EndDir,
+				WantKeystore:        *keyStorePtr,
+				ZeroConfig:          *zcPtr,
+				GenAuth:             false,
+				ReadMemCache:        driverConfigBase.ReadMemCache,
+				SubOutputMemCache:   driverConfigBase.SubOutputMemCache,
+				OutputMemCache:      driverConfigBase.OutputMemCache,
+				MemFs:               driverConfigBase.MemFs,
+				OutputFileSystemDir: driverConfig.OutputFileSystemDir,
+				CertPathOverrides:   certOverrides,
+				Diff:                *diffPtr,
+				Update:              messenger,
+				FileFilter:          envFileFilter,
 			}
 
-			configSlice = append(configSlice, driverConfig)
+			driverConfig.CoreConfig.CurrentTokenNamePtr = &envTokenName
+			driverConfigCopy := driverConfig
 			configCtx.ConfigWg.Add(1)
-			go func(cs *[]config.DriverConfig) {
+			go func(dc *config.DriverConfig) {
 				defer configCtx.ConfigWg.Done()
-				config.ConfigControl(nil, configCtx, &(*cs)[len(*cs)-1], vcutils.GenerateConfigsFromVault)
-				if int(configCtx.GetDiffFileCount()) < (*cs)[len(*cs)-1].DiffCounter { // Without this, resultMap may be missing data when diffing.
-					configCtx.SetDiffFileCount((*cs)[len(*cs)-1].DiffCounter) // This counter helps the diff wait for results
+				config.ConfigControl(nil, configCtx, dc, vcutils.GenerateConfigsFromVault)
+				if int(configCtx.GetDiffFileCount()) < dc.DiffCounter { // Without this, resultMap may be missing data when diffing.
+					configCtx.SetDiffFileCount(dc.DiffCounter) // This counter helps the diff wait for results
 				}
-			}(&configSlice)
+			}(&driverConfigCopy)
 		}
 	} else {
 		if *templateInfoPtr {
@@ -558,32 +667,39 @@ func CommonMain(envDefaultPtr *string,
 				ExitOnFailure:       driverConfigBase.CoreConfig.ExitOnFailure,
 				Log:                 driverConfigBase.CoreConfig.Log,
 			},
-			IsShellSubProcess: driverConfigBase.IsShellSubProcess,
-			SecretMode:        *secretMode,
-			ServicesWanted:    driverConfigBase.ServicesWanted,
-			StartDir:          driverConfigBase.StartDir,
-			EndDir:            driverConfigBase.EndDir,
-			WantKeystore:      *keyStorePtr,
-			NoVault:           driverConfigBase.NoVault,
-			ZeroConfig:        driverConfigBase.ZeroConfig,
-			GenAuth:           false,
-			ReadMemCache:      driverConfigBase.ReadMemCache,
-			SubOutputMemCache: driverConfigBase.SubOutputMemCache,
-			OutputMemCache:    driverConfigBase.OutputMemCache,
-			MemFs:             driverConfigBase.MemFs,
-			CertPathOverrides: certOverrides,
-			Diff:              *diffPtr,
-			FileFilter:        fileFilterSlice,
-			VersionInfo:       eUtils.VersionHelper,
+			IsShellSubProcess:   driverConfigBase.IsShellSubProcess,
+			SecretMode:          *secretMode,
+			ServicesWanted:      selectedServicesWanted,
+			StartDir:            driverConfigBase.StartDir,
+			EndDir:              driverConfigBase.EndDir,
+			WantKeystore:        *keyStorePtr,
+			NoVault:             driverConfigBase.NoVault,
+			ZeroConfig:          driverConfigBase.ZeroConfig,
+			GenAuth:             false,
+			ReadMemCache:        driverConfigBase.ReadMemCache,
+			SubOutputMemCache:   driverConfigBase.SubOutputMemCache,
+			OutputMemCache:      driverConfigBase.OutputMemCache,
+			MemFs:               driverConfigBase.MemFs,
+			OutputFileSystemDir: driverConfig.OutputFileSystemDir,
+			CertPathOverrides:   certOverrides,
+			Diff:                *diffPtr,
+			FileFilter:          fileFilterSlice,
+			VersionInfo:         eUtils.VersionHelper,
 		}
 
 		if *wantCertsPtr {
-			dConfig.ServicesWanted = nil
-		} else if *servicesWanted != "" {
-			dConfig.ServicesWanted = strings.Split(*servicesWanted, ",")
+			if *keyStorePtr != "" && *servicesWanted != "" {
+				swParts := strings.SplitN(strings.ReplaceAll(*servicesWanted, "\\", "/"), "/", 2)
+				if len(swParts) == 2 && swParts[1] != "" {
+					dConfig.KeystoreService = swParts[1]
+				}
+			}
+			if dConfig.KeystoreService == "" && driverConfigBase.KeystoreService != "" {
+				dConfig.KeystoreService = driverConfigBase.KeystoreService
+			}
 		}
 
-		if len(driverConfigBase.DeploymentConfig) > 0 {
+		if driverConfigBase.DeploymentConfig != nil {
 			dConfig.DeploymentConfig = driverConfigBase.DeploymentConfig
 		}
 		configCtx.ConfigWg.Add(1)
@@ -614,11 +730,9 @@ func CommonMain(envDefaultPtr *string,
 			configCtx.EnvSlice = append(configCtx.EnvSlice, "filesys")
 			configCtx.EnvLength = len(configCtx.EnvSlice)
 		}
-		configCtx.ConfigWg.Add(1)
-		go func() {
-			defer configCtx.ConfigWg.Done()
+		configCtx.ConfigWg.Go(func() {
 			eUtils.DiffHelper(configCtx, true)
-		}()
+		})
 	}
 	configCtx.ConfigWg.Wait() // Wait for diff
 	return nil

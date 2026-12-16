@@ -7,9 +7,10 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/trimble-oss/tierceron-core/v2/buildopts/kernelopts"
 	"github.com/trimble-oss/tierceron/buildopts/coreopts"
-	"github.com/trimble-oss/tierceron/buildopts/kernelopts"
 	"github.com/trimble-oss/tierceron/pkg/capauth"
 	vcutils "github.com/trimble-oss/tierceron/pkg/cli/trcconfigbase/utils"
 	"github.com/trimble-oss/tierceron/pkg/cli/trcsubbase"
@@ -24,8 +25,44 @@ const (
 	KERNEL_PIDFILE = "/tmp/trcshk.pid"
 )
 
-// Watches for pidfile deletion and exits  Used by kubernetes to manage pods
-func KernelShutdownWatcher(logger *log.Logger) {
+func gracefulKernelShutdown(driverConfig *config.DriverConfig, logger *log.Logger, kernelPluginHandler *hive.PluginHandler) {
+	if kernelPluginHandler == nil || kernelPluginHandler.Services == nil {
+		return
+	}
+
+	servicesToStop := []*hive.PluginHandler{}
+	for _, serviceHandler := range *kernelPluginHandler.Services {
+		if serviceHandler == nil {
+			continue
+		}
+		if serviceHandler.State == 0 && serviceHandler.PluginMod == nil {
+			continue
+		}
+		servicesToStop = append(servicesToStop, serviceHandler)
+	}
+
+	for _, serviceHandler := range servicesToStop {
+		serviceHandler.PluginserviceStop(driverConfig)
+	}
+
+	for {
+		allStopped := true
+		for _, serviceHandler := range servicesToStop {
+			if serviceHandler != nil && serviceHandler.State != 0 {
+				allStopped = false
+				break
+			}
+		}
+		if allStopped {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// Watches for pidfile deletion and exits. Used by kubernetes to manage pods.
+func KernelShutdownWatcher(driverConfig *config.DriverConfig, getKernelPluginHandler func() *hive.PluginHandler) {
+	logger := driverConfig.CoreConfig.Log
 	if _, err := os.Stat(KERNEL_PIDFILE); os.IsNotExist(err) {
 		_, mkErr := os.Create(KERNEL_PIDFILE)
 		if mkErr != nil {
@@ -46,11 +83,15 @@ func KernelShutdownWatcher(logger *log.Logger) {
 			select {
 			case event := <-watcher.Events:
 				if event.Op&fsnotify.Remove == fsnotify.Remove {
+					gracefulKernelShutdown(driverConfig, l, getKernelPluginHandler())
 					os.Exit(0)
 				}
 			case err := <-watcher.Errors:
-				l.Printf("Pidfile watch error: %s.  Shutting down\n", err.Error())
-				os.Exit(0)
+				if err != nil {
+					l.Printf("Pidfile watch error: %s.  Shutting down\n", err.Error())
+					gracefulKernelShutdown(driverConfig, l, getKernelPluginHandler())
+					os.Exit(0)
+				}
 			}
 		}
 	}(logger)
@@ -66,9 +107,9 @@ func KernelShutdownWatcher(logger *log.Logger) {
 
 // LoadPluginDeploymentScript - Loads a plugin's deploy.trc script directly from vault.
 func LoadPluginDeploymentScript(trcshDriverConfig *capauth.TrcshDriverConfig, trcshConfig *capauth.TrcShConfig, pwd string) ([]byte, error) {
-	if strings.Contains(pwd, "TrcDeploy") && len(trcshDriverConfig.DriverConfig.DeploymentConfig) > 0 {
-		if deployment, ok := trcshDriverConfig.DriverConfig.DeploymentConfig["trcplugin"]; ok {
-			if deploymentAlias, deployAliasOk := trcshDriverConfig.DriverConfig.DeploymentConfig["trcpluginalias"]; deployAliasOk {
+	if strings.Contains(pwd, "TrcDeploy") && trcshDriverConfig.DriverConfig.DeploymentConfig != nil && trcshDriverConfig.DriverConfig.DeploymentConfig != nil {
+		if deployment, ok := (*trcshDriverConfig.DriverConfig.DeploymentConfig)["trcplugin"]; ok {
+			if deploymentAlias, deployAliasOk := (*trcshDriverConfig.DriverConfig.DeploymentConfig)["trcpluginalias"]; deployAliasOk {
 				deployment = deploymentAlias
 			}
 			mergedEnvBasis := trcshDriverConfig.DriverConfig.CoreConfig.EnvBasis
@@ -88,32 +129,25 @@ func LoadPluginDeploymentScript(trcshDriverConfig *capauth.TrcshDriverConfig, tr
 				trcshDriverConfig.DriverConfig.CoreConfig.EnvBasis,
 				trcshDriverConfig.DriverConfig.CoreConfig.Regions,
 				true,
-				trcshDriverConfig.DriverConfig.CoreConfig.Log)
+				trcshDriverConfig.DriverConfig.CoreConfig.Log,
+			)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "Unable to obtain resources for deployment")
 				return nil, err
 			}
-			mod.Env = trcshDriverConfig.DriverConfig.CoreConfig.EnvBasis
-			fmt.Fprintf(os.Stderr, "Loading deployer details for %s and env %s\n", deployment, mod.EnvBasis)
-			deploymentConfig, err := mod.ReadData(fmt.Sprintf("super-secrets/Index/TrcVault/trcplugin/%s/Certify", deployment))
-			if _, ok := deploymentConfig["trcdeploybasis"]; !ok {
-				// Whether to load agent deployment script from env basis instead of provided env.
-				// By default, we always use agent provided env to load the script.
-				// In presence of trcdeploybasis, we'll leave the mod Env as EnvBasis and continue.
+
+			// DeploymentConfig is already initialized by TrcshInitConfig
+			if _, ok := (*trcshDriverConfig.DriverConfig.DeploymentConfig)["trcdeploybasis"]; !ok {
 				mod.Env = trcshDriverConfig.DriverConfig.CoreConfig.Env
+			} else {
+				mod.Env = trcshDriverConfig.DriverConfig.CoreConfig.EnvBasis
 			}
-			if err != nil {
-				fmt.Fprintln(os.Stderr, "Unable to obtain config for deployment")
-				return nil, err
-			}
-			deploymentConfig["trcpluginalias"] = deployment
-			trcshDriverConfig.DriverConfig.DeploymentConfig = deploymentConfig
-			if trcDeployRoot, ok := trcshDriverConfig.DriverConfig.DeploymentConfig["trcdeployroot"]; ok {
+			if trcDeployRoot, ok := (*trcshDriverConfig.DriverConfig.DeploymentConfig)["trcdeployroot"]; ok {
 				trcshDriverConfig.DriverConfig.StartDir = []string{fmt.Sprintf("%s/trc_templates", trcDeployRoot.(string))}
 				trcshDriverConfig.DriverConfig.EndDir = trcDeployRoot.(string)
 			}
 
-			if trcProjectService, ok := trcshDriverConfig.DriverConfig.DeploymentConfig["trcprojectservice"]; ok && strings.Contains(trcProjectService.(string), "/") {
+			if trcProjectService, ok := (*trcshDriverConfig.DriverConfig.DeploymentConfig)["trcprojectservice"]; ok && strings.Contains(trcProjectService.(string), "/") {
 				var content []byte
 				trcProjectServiceSlice := strings.Split(trcProjectService.(string), "/")
 				fmt.Fprintf(os.Stderr, "Loading deployment script for %s and env %s\n", deployment, mod.Env)
@@ -170,7 +204,7 @@ func GetDeployers(kernelPluginHandler *hive.PluginHandler,
 	trcshDriverConfig *capauth.TrcshDriverConfig,
 	deploymentShardsSet map[string]struct{},
 	exeTypeFlags ...*bool,
-) ([]string, error) {
+) ([]*map[string]interface{}, error) {
 	isDrone := false
 	isShellRunner := false
 	if len(exeTypeFlags) > 0 {
@@ -217,7 +251,9 @@ func GetDeployers(kernelPluginHandler *hive.PluginHandler,
 	if deploymentListData == nil {
 		return nil, errors.New("no plugins available")
 	}
-	deploymentList := []string{}
+	deploymentList := []*map[string]interface{}{}
+	logger := trcshDriverConfig.DriverConfig.CoreConfig.Log
+	listedDeployments := make(map[string]bool)
 	var machineID string
 	if isDrone && !isShellRunner && !kernelopts.BuildOptions.IsKernel() {
 		machineID = coreopts.BuildOptions.GetMachineID()
@@ -237,12 +273,36 @@ func GetDeployers(kernelPluginHandler *hive.PluginHandler,
 					continue
 				}
 			}
+			listedDeployments[deployment] = true
 
 			deploymentConfig, deploymentConfigErr := mod.ReadData(fmt.Sprintf("super-secrets/Index/TrcVault/trcplugin/%s/Certify", deployment))
-			if deploymentConfigErr != nil || deploymentConfig == nil {
+			if deploymentConfigErr != nil {
+				logger.Printf("Skipping deployment %s: cannot read Certify metadata: %s\n", deployment, eUtils.SanitizeForLogging(deploymentConfigErr.Error()))
 				continue
 			}
-			if _, ok := deploymentConfig["trctype"]; !ok {
+			if deploymentConfig == nil {
+				logger.Printf("Skipping deployment %s: Certify metadata is missing\n", deployment)
+				continue
+			}
+			deploymentType, ok := deploymentConfig["trctype"].(string)
+			if !ok || deploymentType == "" {
+				logger.Printf("Skipping deployment %s: Certify trctype must be a non-empty string\n", deployment)
+				continue
+			}
+
+			if _, ok := deploymentConfig["trcplugin"]; !ok {
+				trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf("Missing Certify entry, ignoring deployment: %s\n", deployment)
+				continue
+			}
+
+			if trcplugin, ok := deploymentConfig["trcplugin"].(string); !ok || trcplugin != deployment {
+				trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf("Ignoring invalid deployment name: %s\n", deployment)
+				continue
+			}
+
+			// Skip trcshcmdtoolplugin types if running on Kubernetes
+			if deploymentType == "trcshcmdtoolplugin" && hive.IsRunningInKubernetes() {
+				trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf("Skipping trcshcmdtoolplugin %s on Kubernetes\n", deployment)
 				continue
 			}
 
@@ -278,9 +338,13 @@ func GetDeployers(kernelPluginHandler *hive.PluginHandler,
 				}
 				isValidInstance := false
 				if validEnv, ok := deploymentConfig["instances"]; ok && kernelopts.BuildOptions.IsKernel() {
-					kernelID := kernelPluginHandler.GetKernelID()
 					if instances, ok := validEnv.(string); ok {
 						if len(instances) > 0 {
+							if instances == "*" {
+								isValidInstance = true
+								goto allvalid
+							}
+							kernelID := kernelPluginHandler.GetKernelID()
 							instancesList := strings.Split(instances, ",")
 							for _, instance := range instancesList {
 								if instance == "*" {
@@ -303,20 +367,36 @@ func GetDeployers(kernelPluginHandler *hive.PluginHandler,
 						return nil, errors.New("unexpected type of instances returned from vault for " + deployment)
 					}
 				}
-				if kernelopts.BuildOptions.IsKernel() && isValidInstance && (deploymentConfig["trctype"].(string) == "trcshpluginservice" || deploymentConfig["trctype"].(string) == "trcshkubeservice" || deploymentConfig["trctype"].(string) == "trcflowpluginservice") {
-					deploymentList = append(deploymentList, deployment)
-				} else if (deploymentConfig["trctype"].(string) == "trcshservice" || deploymentConfig["trctype"].(string) == "trcflowpluginservice") && len(valid_id) > 0 && valid_id == machineID {
-					deploymentList = append(deploymentList, deployment)
+			allvalid:
+				if kernelopts.BuildOptions.IsKernel() && isValidInstance && (deploymentType == "trcshpluginservice" || deploymentType == "trcshkubeservice" || deploymentType == "trcflowpluginservice" || deploymentType == "trcshcmdtoolplugin") {
+					deploymentList = append(deploymentList, &deploymentConfig)
+				} else if (deploymentType == "trcshservice" || deploymentType == "trcflowpluginservice" || deploymentType == "trcshpluginservice") && len(valid_id) > 0 && valid_id == machineID {
+					deploymentList = append(deploymentList, &deploymentConfig)
+				} else if (deploymentType == "agent") &&
+					coreopts.BuildOptions != nil &&
+					coreopts.BuildOptions.GetDefaultDeployments != nil &&
+					len(coreopts.BuildOptions.GetDefaultDeployments()) > 0 &&
+					len(valid_id) > 0 && valid_id == machineID {
+					deploymentList = append(deploymentList, &deploymentConfig)
+				} else {
+					logger.Printf("Skipping deployment %s: deployment type or instance assignment does not match this runtime (kernel instance match: %t)\n", deployment, isValidInstance)
 				}
 			} else {
 				if trcshDriverConfig.DriverConfig.CoreConfig.IsEditor {
-					deploymentList = append(deploymentList, deployment)
+					deploymentList = append(deploymentList, &deploymentConfig)
 				} else {
-					if deploymentConfig["trctype"].(string) == "trcshcmdtoolplugin" || deploymentConfig["trctype"].(string) == "trcflowpluginservice" {
-						deploymentList = append(deploymentList, deployment)
+					if deploymentType == "trcshcmdtoolplugin" || deploymentType == "trcflowpluginservice" {
+						deploymentList = append(deploymentList, &deploymentConfig)
+					} else {
+						logger.Printf("Skipping deployment %s: deployment type is not supported outside editor or drone mode\n", deployment)
 					}
 				}
 			}
+		}
+	}
+	for deployment := range deploymentShardsSet {
+		if !listedDeployments[deployment] {
+			logger.Printf("Skipping deployment %s: requested plugin was not returned by the Vault deployment index\n", deployment)
 		}
 	}
 	return deploymentList, nil

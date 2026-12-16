@@ -86,8 +86,14 @@ func GetLocalHost() string {
 	return "https://tierceron.test:1234"
 }
 
-// GetRegion - return the region.  Override this function to provide default region given a host name.
-func GetRegion(hostName string) string {
+// GetRegionByHost - return the region for a given host name.  Override this function to provide region mapping by host name.
+func GetRegionByHost(hostName string) string {
+	return "west"
+}
+
+// GetDefaultRegion - return the default region.  Override this function to provide a custom default region.
+// Any time this region is specified, it will initiate loading of default configurations
+func GetDefaultRegion() string {
 	return "west"
 }
 
@@ -261,11 +267,17 @@ func GetPluginRestrictedMappings() map[string][][]string {
 		"trcshqk": {
 			[]string{"-templateFilter=APIMConfig/APIMConfig", "-restricted=APIMConfig", "-serviceFilter=config", "-indexFilter=config"},
 		},
+		"trcsh-cursor-bw": {
+			[]string{"-templateFilter=Common/serviceclientcert.pem,Common/servicecert.crt,Common/servicekey.key,TrcVault/TrcshCursorBW", "-restricted=TrcshCursorBW", "-serviceFilter=config", "-indexFilter=config"},
+		},
 		"trcsh-cursor-aw": {
-			[]string{"-templateFilter=TrcVault/TrcshCursorAW", "-restricted=TrcshCursorAW", "-serviceFilter=config", "-indexFilter=config"},
+			[]string{"-templateFilter=Common/serviceclientcert.pem,Common/servicecert.crt,Common/servicekey.key,TrcVault/TrcshCursorAW", "-restricted=TrcshCursorAW", "-serviceFilter=config", "-indexFilter=config"},
 		},
 		"trcsh-cursor-k": {
-			[]string{"-templateFilter=TrcVault/TrcshCursorK", "-restricted=TrcshCursorK", "-serviceFilter=config", "-indexFilter=config"},
+			[]string{"-templateFilter=Common/serviceclientcert.pem,Common/servicecert.crt,Common/servicekey.key,TrcVault/TrcshCursorK", "-restricted=TrcshCursorK", "-serviceFilter=config", "-indexFilter=config"},
+		},
+		"trcsh-cursor-z": {
+			[]string{"-templateFilter=Common/serviceclientcert.pem,Common/servicecert.crt,Common/servicekey.key,TrcVault/TrcshCursorZ", "-restricted=TrcshCursorZ", "-serviceFilter=config", "-indexFilter=config"},
 		},
 		"trc-vault-plugin": {
 			[]string{"-templateFilter=FlumeDatabase/TierceronFlow", "-indexed=FlumeDatabase", "-serviceFilter=TierceronFlow", "-indexFilter=flowName"},

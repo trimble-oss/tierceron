@@ -48,7 +48,6 @@ func PluginInitNewRelic(driverConfig *config.DriverConfig, mod *helperkv.Modifie
 					newrelic.ConfigDebugLogger(os.Stdout),
 					newrelic.ConfigInfoLogger(os.Stdout),
 				)
-
 				if err != nil {
 					driverConfig.CoreConfig.Log.Println("Error setting up newrelic:", err)
 					os.Exit(-1)
@@ -67,51 +66,96 @@ func PluginInitNewRelic(driverConfig *config.DriverConfig, mod *helperkv.Modifie
 	}
 }
 
-var onceAuth sync.Once
-var gCapInitted bool = false
+var (
+	onceAuth    sync.Once
+	gCapInitted bool = false
+)
 
 func IsCapInitted() bool { return gCapInitted }
 
 func PluginTapFeatherInit(trcshDriverConfig *capauth.TrcshDriverConfig, pluginConfig map[string]any) error {
-	var goMod *helperkv.Modifier
-	var vault *sys.Vault
-	var err error
-
-	//Grabbing configs
+	if trcshDriverConfig == nil {
+		return errors.New("missing trcsh driver config for feather init")
+	}
+	if trcshDriverConfig.DriverConfig == nil {
+		return errors.New("missing driver config for feather init")
+	}
+	if trcshDriverConfig.DriverConfig.CoreConfig == nil {
+		return errors.New("missing core config for feather init")
+	}
+	if trcshDriverConfig.DriverConfig.CoreConfig.Log == nil {
+		return errors.New("missing core config log for feather init")
+	}
+	if pluginConfig == nil {
+		trcshDriverConfig.DriverConfig.CoreConfig.Log.Println("PluginTapFeatherInit missing plugin config.")
+		return errors.New("missing plugin config for feather init")
+	}
+	env, envOk := pluginConfig["env"].(string)
+	if !envOk || len(env) == 0 {
+		trcshDriverConfig.DriverConfig.CoreConfig.Log.Println("PluginTapFeatherInit missing env in plugin config.")
+		return errors.New("missing env for feather init")
+	}
+	trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf("PluginTapFeatherInit start env=%s envBasis=%s\n", env, trcshDriverConfig.DriverConfig.CoreConfig.EnvBasis)
 	tempAddr := pluginConfig["vaddress"]
 	tempTokenPtr := pluginConfig["tokenptr"]
+	defer func() {
+		pluginConfig["vaddress"] = tempAddr
+		pluginConfig["tokenptr"] = tempTokenPtr
+	}()
 	if cAddr, cAddressOk := pluginConfig["caddress"].(string); cAddressOk && len(cAddr) > 0 {
+		trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf("PluginTapFeatherInit using caddress override for env=%s\n", env)
 		pluginConfig["vaddress"] = cAddr
 	} else {
 		eUtils.LogWarningMessage(trcshDriverConfig.DriverConfig.CoreConfig, "Unexpectedly caddress not available", false)
 	}
 	if cTokenPtr, cTokOk := pluginConfig["ctokenptr"].(*string); cTokOk && eUtils.RefLength(cTokenPtr) > 0 {
+		trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf("PluginTapFeatherInit using curator token override for env=%s tokenLength=%d\n", env, eUtils.RefLength(cTokenPtr))
 		pluginConfig["tokenptr"] = cTokenPtr
 	}
 
 	if tokenPtr, tokPtrOk := pluginConfig["tokenptr"].(*string); tokPtrOk && eUtils.RefLength(tokenPtr) < 5 {
 		eUtils.LogWarningMessage(trcshDriverConfig.DriverConfig.CoreConfig, "WARNING: Unexpectedly token not available", false)
+	} else if tokPtrOk {
+		trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf("PluginTapFeatherInit token available for env=%s tokenLength=%d\n", env, eUtils.RefLength(tokenPtr))
+	} else {
+		trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf("PluginTapFeatherInit tokenptr missing or not a string pointer for env=%s\n", env)
 	}
-	trcshDriverConfig.DriverConfig, goMod, vault, err = eUtils.InitVaultModForPlugin(pluginConfig,
-		cache.NewTokenCache("config_token_pluginany",
-			eUtils.RefMap(pluginConfig, "tokenptr"),
-			eUtils.RefMap(pluginConfig, "vaddress")),
+	var featherMod *helperkv.Modifier
+	var vault *sys.Vault
+	var modErr error
+	tokenCache, err := cache.NewTokenCache("config_token_pluginany",
+		eUtils.RefMap(pluginConfig, "tokenptr"),
+		eUtils.RefMap(pluginConfig, "vaddress"))
+	if err != nil {
+		return err
+	}
+	// Create modifier from kernel's TokenCache for cert loading (use kernel's env-based token with full permissions)
+	trcshDriverConfig.DriverConfig, featherMod, vault, modErr = eUtils.InitVaultModForPlugin(pluginConfig,
+		tokenCache,
 		"config_token_pluginany", trcshDriverConfig.DriverConfig.CoreConfig.Log)
 	if vault != nil {
 		defer vault.Close()
 	}
-
-	if goMod != nil {
-		defer goMod.Release()
+	if modErr != nil {
+		eUtils.LogErrorMessage(trcshDriverConfig.DriverConfig.CoreConfig, "Could not create feather modifier for feather init.", true)
+		return modErr
 	}
+	if featherMod != nil {
+		defer featherMod.Release()
+	}
+
 	pluginConfig["vaddress"] = tempAddr
 	pluginConfig["tokenptr"] = tempTokenPtr
 
-	if err != nil {
-		eUtils.LogErrorMessage(trcshDriverConfig.DriverConfig.CoreConfig, "Could not access vault.  Failure to start.", true)
-		return err
+	// Use feather's modifier from TokenCache for cert loading (has full-permission token)
+	trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf("PluginTapFeatherInit invoking TapFeatherInit env=%s\n", env)
+	tapErr := TapFeatherInit(trcshDriverConfig.DriverConfig, featherMod, pluginConfig, true, trcshDriverConfig.DriverConfig.CoreConfig.Log)
+	if tapErr != nil {
+		trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf("PluginTapFeatherInit failed env=%s error=%s\n", env, tapErr.Error())
+		return tapErr
 	}
-	return TapFeatherInit(trcshDriverConfig.DriverConfig, goMod, pluginConfig, true, trcshDriverConfig.DriverConfig.CoreConfig.Log)
+	trcshDriverConfig.DriverConfig.CoreConfig.Log.Printf("PluginTapFeatherInit complete env=%s\n", env)
+	return nil
 }
 
 func TapFeatherInit(driverConfig *config.DriverConfig, mod *helperkv.Modifier, pluginConfig map[string]any, wantsFeathering bool, logger *log.Logger) error {
@@ -119,7 +163,7 @@ func TapFeatherInit(driverConfig *config.DriverConfig, mod *helperkv.Modifier, p
 	var ok bool
 	logger.Printf("TapFeatherInit\n")
 
-	if ok, err = servercapauth.ValidateTrcshPathSha(mod, pluginConfig, logger); ok {
+	if ok, err = servercapauth.ValidateTrcshPathSha(driverConfig, mod, pluginConfig, logger); ok {
 		// Only start up if trcsh is up to date....
 		onceAuth.Do(func() {
 			logger.Printf("Initiating tap.\n")
@@ -130,7 +174,7 @@ func TapFeatherInit(driverConfig *config.DriverConfig, mod *helperkv.Modifier, p
 
 				var featherAuth *servercapauth.FeatherAuth = nil
 				if pluginConfig["env"].(string) == "dev" || pluginConfig["env"].(string) == "staging" {
-					featherAuth, err = servercapauth.Init(mod, pluginConfig, wantsFeathering, logger)
+					featherAuth, err = servercapauth.Init(driverConfig, mod, pluginConfig, wantsFeathering, logger)
 					if err != nil {
 						eUtils.LogErrorMessage(driverConfig.CoreConfig, "Skipping cap auth init.", false)
 						return
@@ -142,10 +186,15 @@ func TapFeatherInit(driverConfig *config.DriverConfig, mod *helperkv.Modifier, p
 						pluginConfig["trcHatWantsFeathering"] = "true"
 					}
 				}
-				servercapauth.Memorize(pluginConfig, logger)
+				servercapauth.Memorize(driverConfig, pluginConfig, logger)
 
 				// Not really clear how cap auth would do this...
-				go servercapauth.Start(featherAuth, pluginConfig["env"].(string), logger)
+				var startReady sync.WaitGroup
+				if featherAuth != nil && len(featherAuth.SecretsPort) > 0 {
+					startReady.Add(1)
+				}
+				go servercapauth.Start(driverConfig, featherAuth, pluginConfig["env"].(string), logger, &startReady)
+				startReady.Wait() // Wait for server to bind port
 				logger.Printf("Cap auth feather init complete for env: %s\n", pluginConfig["env"].(string))
 
 				gCapInitted = true

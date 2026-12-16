@@ -19,18 +19,17 @@ import (
 	"strings"
 	"time"
 
+	"github.com/trimble-oss/tierceron-core/v2/buildopts/kernelopts"
 	"github.com/trimble-oss/tierceron-core/v2/buildopts/memprotectopts"
 	"github.com/trimble-oss/tierceron-core/v2/buildopts/plugincoreopts"
 	"github.com/trimble-oss/tierceron/atrium/vestibulum/pluginutil/certify"
 	"github.com/trimble-oss/tierceron/buildopts"
 	"github.com/trimble-oss/tierceron/buildopts/coreopts"
-	"github.com/trimble-oss/tierceron/buildopts/kernelopts"
 	"github.com/trimble-oss/tierceron/pkg/capauth"
 	trcvutils "github.com/trimble-oss/tierceron/pkg/core/util"
 	"github.com/trimble-oss/tierceron/pkg/core/util/docker"
 	"github.com/trimble-oss/tierceron/pkg/core/util/hive"
 	"github.com/trimble-oss/tierceron/pkg/core/util/repository"
-	"github.com/trimble-oss/tierceron/pkg/utils"
 	eUtils "github.com/trimble-oss/tierceron/pkg/utils"
 
 	trcapimgmtbase "github.com/trimble-oss/tierceron/atrium/vestibulum/trcdb/trcapimgmtbase"
@@ -46,7 +45,14 @@ func CommonMain(envPtr *string,
 	argLines []string,
 	trcshDriverConfig *capauth.TrcshDriverConfig,
 	mainPluginHandler ...*hive.PluginHandler,
-) error {
+) (resultErr error) {
+	endOperation := memprotectopts.BeginProtectedOperation()
+	defer func() {
+		if err := endOperation(); err != nil {
+			resultErr = errors.Join(resultErr, err)
+		}
+	}()
+
 	var flagEnvPtr *string
 	var tokenPtr *string
 	var addrPtr *string
@@ -105,6 +111,7 @@ func CommonMain(envPtr *string,
 	codeBundlePtr := flagset.String("codeBundle", "", "Code bundle to deploy.")
 	expandTargetPtr := flagset.Bool("expandTarget", false, "Used to unzip files at deploy path")
 	trcbootstrapPtr := flagset.String("trcbootstrap", "/deploy/deploy.trc", "Used to unzip files at deploy path")
+	instancesPtr := flagset.String("instances", "", "Used to specify pod instances for deployment")
 
 	// Common plugin flags...
 	pluginNamePtr := flagset.String("pluginName", "", "Used to certify vault plugin")
@@ -133,8 +140,21 @@ func CommonMain(envPtr *string,
 	certPathPtr := flagset.String("certPath", "", "Path to certificate to push to Azure")
 	isGetCommand := false
 	repoName := ""
-
+	isRunnableKernelPlugin := false
+	isInternalKernelPlugin := false
 	if !trcshDriverConfig.DriverConfig.CoreConfig.IsShell {
+		isRunnableKernelPlugin = trcshDriverConfig.DriverConfig != nil &&
+			trcshDriverConfig.DriverConfig.DeploymentConfig != nil &&
+			(*trcshDriverConfig.DriverConfig.DeploymentConfig)["trctype"] != nil &&
+			((*trcshDriverConfig.DriverConfig.DeploymentConfig)["trctype"] == "trcshpluginservice" ||
+				(kernelopts.BuildOptions.IsKernel() && (*trcshDriverConfig.DriverConfig.DeploymentConfig)["trctype"] == "trcflowpluginservice"))
+
+		isInternalKernelPlugin = trcshDriverConfig.DriverConfig != nil &&
+			trcshDriverConfig.DriverConfig.DeploymentConfig != nil &&
+			(*trcshDriverConfig.DriverConfig.DeploymentConfig)["trctype"] != nil &&
+			((*trcshDriverConfig.DriverConfig.DeploymentConfig)["trctype"] == "kernelplugin" ||
+				(*trcshDriverConfig.DriverConfig.DeploymentConfig)["trctype"] == "trcshcmdtoolplugin")
+
 		args := argLines[1:]
 		argOffset := 1
 		// Check for commands before validating flags
@@ -177,7 +197,11 @@ func CommonMain(envPtr *string,
 			tokenNamePtr = new(string)
 			*tokenNamePtr = fmt.Sprintf("config_token_plugin%s", *envPtr)
 		}
-		trcshDriverConfig.DriverConfig.CoreConfig.TokenCache.AddToken(*tokenNamePtr, tokenPtr)
+		if eUtils.RefLength(tokenPtr) > 0 {
+			if err := trcshDriverConfig.DriverConfig.CoreConfig.TokenCache.AddToken(*tokenNamePtr, tokenPtr); err != nil {
+				return err
+			}
+		}
 		trcshDriverConfig.DriverConfig.CoreConfig.CurrentTokenNamePtr = tokenNamePtr
 	} else {
 		argOffset := 1
@@ -209,6 +233,9 @@ func CommonMain(envPtr *string,
 		}
 		trcshDriverConfig.DriverConfig.CoreConfig.CurrentTokenNamePtr = tokenNamePtr
 	}
+	if eUtils.HasInvalidAddrFlag(flagset) {
+		return nil
+	}
 
 	if trcshDriverConfig.DriverConfig.CoreConfig.Log == nil && logFilePtr != nil {
 		f, err := os.OpenFile(*logFilePtr, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
@@ -220,17 +247,21 @@ func CommonMain(envPtr *string,
 		trcshDriverConfig.DriverConfig.CoreConfig.Log = logger
 	}
 
-	if !kernelopts.BuildOptions.IsKernel() {
-		if utils.RefLength(addrPtr) == 0 {
-			eUtils.ReadAuthParts(trcshDriverConfig.DriverConfig, false)
+	if !isRunnableKernelPlugin && !isInternalKernelPlugin {
+		if eUtils.RefLength(addrPtr) == 0 {
+			if _, _, err := eUtils.ReadAuthParts(trcshDriverConfig.DriverConfig, false); err != nil {
+				return err
+			}
 		} else {
-			trcshDriverConfig.DriverConfig.CoreConfig.TokenCache.SetVaultAddress(addrPtr)
+			if err := trcshDriverConfig.DriverConfig.CoreConfig.TokenCache.SetVaultAddress(addrPtr); err != nil {
+				return err
+			}
 		}
 	}
 
-	if trcshDriverConfig != nil && trcshDriverConfig.DriverConfig.DeploymentConfig["trcpluginalias"] != nil {
+	if trcshDriverConfig != nil && trcshDriverConfig.DriverConfig != nil && trcshDriverConfig.DriverConfig.DeploymentConfig != nil && (*trcshDriverConfig.DriverConfig.DeploymentConfig)["trcpluginalias"] != nil {
 		// Prefer internal definition of alias
-		*pluginNameAliasPtr = trcshDriverConfig.DriverConfig.DeploymentConfig["trcpluginalias"].(string)
+		*pluginNameAliasPtr = (*trcshDriverConfig.DriverConfig.DeploymentConfig)["trcpluginalias"].(string)
 	}
 
 	if (len(*newrelicAppNamePtr) == 0 && len(*newrelicLicenseKeyPtr) != 0) || (len(*newrelicAppNamePtr) != 0 && len(*newrelicLicenseKeyPtr) == 0) {
@@ -302,6 +333,7 @@ func CommonMain(envPtr *string,
 			return errors.New("-pathParam can only contain alphanumberic characters or underscores")
 		}
 	}
+
 	if *agentdeployPtr || *winservicestopPtr || *winservicestartPtr || *codebundledeployPtr || *pluginservicestopPtr || *pluginservicestartPtr {
 		*pluginTypePtr = "trcshservice"
 	}
@@ -415,8 +447,9 @@ func CommonMain(envPtr *string,
 	}
 	trcshConfig.FeatherCtlCb = trcshDriverConfigBase.FeatherCtlCb
 	trcshConfig.FeatherCtx = trcshDriverConfigBase.FeatherCtx
-	if trcshConfig.FeatherCtx != nil && flagEnvPtr != nil && strings.HasPrefix(*flagEnvPtr, *trcshConfig.FeatherCtx.Env) {
+	if trcshConfig.FeatherCtx != nil && flagEnvPtr != nil && trcshConfig.FeatherCtx.Env != nil && strings.HasPrefix(*flagEnvPtr, *trcshConfig.FeatherCtx.Env) {
 		// take on the environment context of the provided flag... like dev-1
+		// Note: This updates the FeatherCtx.Env which is used later in FeatherCtlCb at line ~1250
 		trcshConfig.FeatherCtx.Env = flagEnvPtr
 	}
 
@@ -430,30 +463,36 @@ func CommonMain(envPtr *string,
 		trcshDriverConfigBase.DriverConfig.SubSectionValue = *pluginNameAliasPtr
 	} else if *pluginNamePtr != "" {
 		trcshDriverConfigBase.DriverConfig.SubSectionValue = strings.Split(*pluginNamePtr, ":")[0]
-	} else if deploy_plugin, ok := trcshDriverConfigBase.DriverConfig.DeploymentConfig["trcplugin"]; ok {
-		if subsv, k := deploy_plugin.(string); k {
-			trcshDriverConfigBase.DriverConfig.SubSectionValue = subsv
-			*pluginNamePtr = subsv
+	} else if trcshDriverConfigBase.DriverConfig.DeploymentConfig != nil {
+		if deployPlugin, ok := (*trcshDriverConfigBase.DriverConfig.DeploymentConfig)["trcplugin"]; ok {
+			if subsv, k := deployPlugin.(string); k {
+				trcshDriverConfigBase.DriverConfig.SubSectionValue = subsv
+				*pluginNamePtr = subsv
+			}
 		}
 	}
 
 	var pluginHandler *hive.PluginHandler = nil
 	var kernelPluginHandler *hive.PluginHandler = nil
 	if *pluginNamePtr == "" {
-		if deploy_plugin, ok := trcshDriverConfigBase.DriverConfig.DeploymentConfig["trcplugin"]; ok {
-			if dep, k := deploy_plugin.(string); k {
-				*pluginNamePtr = dep
+		if trcshDriverConfigBase.DriverConfig.DeploymentConfig != nil {
+			if deployPlugin, ok := (*trcshDriverConfigBase.DriverConfig.DeploymentConfig)["trcplugin"]; ok {
+				if dep, k := deployPlugin.(string); k {
+					*pluginNamePtr = dep
+				} else {
+					trcshDriverConfigBase.DriverConfig.CoreConfig.Log.Println("Unexpected type for plugin name.")
+				}
 			} else {
-				trcshDriverConfigBase.DriverConfig.CoreConfig.Log.Println("Unexpected type for plugin name.")
+				trcshDriverConfigBase.DriverConfig.CoreConfig.Log.Println("Unable to set plugin name.")
 			}
-		} else {
-			trcshDriverConfigBase.DriverConfig.CoreConfig.Log.Println("Unable to set plugin name.")
 		}
 	}
-	if kernelopts.BuildOptions.IsKernel() {
+
+	if isRunnableKernelPlugin || isInternalKernelPlugin {
 		if len(mainPluginHandler) > 0 && mainPluginHandler[0] != nil && mainPluginHandler[0].Services != nil {
 			kernelPluginHandler = mainPluginHandler[0]
 			pluginHandler = kernelPluginHandler.GetPluginHandler(*pluginNamePtr, trcshDriverConfigBase.DriverConfig)
+			pluginHandler.Id = kernelPluginHandler.Id
 			pluginHandler.KernelId = kernelPluginHandler.KernelId
 		}
 	}
@@ -520,11 +559,32 @@ func CommonMain(envPtr *string,
 	}
 
 	// Get existing configs if they exist...
-	pluginToolConfig, plcErr := trcvutils.GetPluginToolConfig(trcshDriverConfigBase.DriverConfig, mod, coreopts.BuildOptions.InitPluginConfig(map[string]any{}), *defineServicePtr)
-	if plcErr != nil {
-		fmt.Fprintln(os.Stderr, plcErr.Error())
-		return plcErr
+	var pluginToolConfig map[string]any
+	var plcErr error
+
+	// For internal kernel plugins, that provide their own DeploymentConfig directly
+	if isInternalKernelPlugin && trcshDriverConfigBase.DriverConfig.DeploymentConfig != nil {
+		trcshDriverConfigBase.DriverConfig.CoreConfig.Log.Println("Using hardcoded DeploymentConfig for internal kernel plugin")
+		pluginToolConfig = *trcshDriverConfigBase.DriverConfig.DeploymentConfig
+	} else {
+		pluginToolConfig, plcErr = trcvutils.GetPluginToolConfig(trcshDriverConfigBase.DriverConfig, mod, coreopts.BuildOptions.InitPluginConfig(map[string]any{}), *defineServicePtr)
+		if plcErr != nil {
+			trcshDriverConfigBase.DriverConfig.CoreConfig.Log.Println(plcErr.Error())
+			return plcErr
+		}
 	}
+	defer func() {
+		// Reclamation waits until all deployments finish. Keep retained
+		// DeploymentConfig values and cached token pointers.
+		shared := []map[string]any{}
+		if trcshDriverConfigBase.DriverConfig.DeploymentConfig != nil {
+			shared = append(shared, *trcshDriverConfigBase.DriverConfig.DeploymentConfig)
+		}
+		if releaseErr := memprotectopts.ReleaseStringValues(pluginToolConfig, shared...); releaseErr != nil {
+			trcshDriverConfigBase.DriverConfig.CoreConfig.Log.Printf("Plugin configuration release incomplete: %v\n", releaseErr)
+		}
+	}()
+
 	if *certifyImagePtr {
 		trcshDriverConfigBase.DriverConfig.CoreConfig.Log.Printf("Certify begin activities\n")
 	}
@@ -570,6 +630,7 @@ func CommonMain(envPtr *string,
 	}
 	pluginToolConfig["pluginNamePtr"] = *pluginNamePtr
 	pluginToolConfig["serviceNamePtr"] = *serviceNamePtr
+	pluginToolConfig["instancesPtr"] = *instancesPtr
 	pluginToolConfig["projectservicePtr"] = *projectservicePtr
 	pluginToolConfig["deployrootPtr"] = *deployrootPtr
 	pluginToolConfig["deploysubpathPtr"] = *deploysubpathPtr
@@ -754,6 +815,9 @@ func CommonMain(envPtr *string,
 		if nrLicenseKey, ok := pluginToolConfig["newrelicLicenseKey"].(string); ok && nrLicenseKey != "" {
 			writeMap["newrelic_license_key"] = pluginToolConfig["newrelicLicenseKey"].(string)
 		}
+		if instances, ok := pluginToolConfig["instancesPtr"].(string); ok && instances != "" {
+			writeMap["instances"] = instances
+		}
 
 		_, err = mod.Write(pluginToolConfig["pluginpath"].(string), writeMap, trcshDriverConfigBase.DriverConfig.CoreConfig.Log)
 		if err != nil {
@@ -775,18 +839,46 @@ func CommonMain(envPtr *string,
 		fmt.Fprintf(os.Stderr, "Service stopped: %s\n", pluginToolConfig["trcservicename"].(string))
 
 	} else if *winservicestartPtr {
-		fmt.Fprintf(os.Stderr, "Starting service %s\n", pluginToolConfig["trcservicename"].(string))
-		//		cmd := exec.Command("sc", "start", pluginToolConfig["trcservicename"].(string))
-		cmd := exec.Command("net", "start", pluginToolConfig["trcservicename"].(string))
-		err := cmd.Run()
-		if err != nil && strings.Contains(err.Error(), "2185") {
-			// Only break if service isn't defined...
-			fmt.Fprintln(os.Stderr, err)
-			return err
+		serviceName := pluginToolConfig["trcservicename"].(string)
+		fmt.Fprintf(os.Stderr, "Starting service %s\n", serviceName)
+		//		cmd := exec.Command("sc", "start", serviceName)
+		for attempt := 0; attempt < 3; attempt++ {
+			cmd := exec.Command("net", "start", serviceName)
+			output, err := cmd.CombinedOutput()
+			if err == nil {
+				break
+			}
+
+			outputText := strings.TrimSpace(string(output))
+			if strings.Contains(err.Error(), "2185") || strings.Contains(outputText, "2185") {
+				// Only break if service isn't defined...
+				if outputText != "" {
+					fmt.Fprintln(os.Stderr, outputText)
+				} else {
+					fmt.Fprintln(os.Stderr, err)
+				}
+				return err
+			}
+
+			lowerOutput := strings.ToLower(outputText)
+			if strings.Contains(err.Error(), "1056") || strings.Contains(outputText, "1056") || strings.Contains(lowerOutput, "already been started") {
+				break
+			}
+
+			if attempt == 2 {
+				if outputText != "" {
+					fmt.Fprintln(os.Stderr, outputText)
+				} else {
+					fmt.Fprintln(os.Stderr, err)
+				}
+				return err
+			}
+
+			time.Sleep(time.Second)
 		}
-		fmt.Fprintf(os.Stderr, "Service started: %s\n", pluginToolConfig["trcservicename"].(string))
+		fmt.Fprintf(os.Stderr, "Service started: %s\n", serviceName)
 	} else if *codebundledeployPtr {
-		if plugincoreopts.BuildOptions.IsPluginHardwired() {
+		if (isRunnableKernelPlugin || isInternalKernelPlugin) && plugincoreopts.BuildOptions.IsPluginHardwired() {
 			var deployRoot string
 			if deploySubPath, ok := pluginToolConfig["trcdeploysubpath"]; ok {
 				deployRoot = filepath.Join(pluginToolConfig["trcdeployroot"].(string), deploySubPath.(string))
@@ -805,8 +897,8 @@ func CommonMain(envPtr *string,
 			return nil
 		}
 		if pluginToolConfig["trcsha256"] == nil || len(pluginToolConfig["trcsha256"].(string)) == 0 {
-			if trcshDriverConfigBase.DriverConfig.DeploymentConfig != nil && trcshDriverConfigBase.DriverConfig.DeploymentConfig["trcsha256"] != nil && len(trcshDriverConfigBase.DriverConfig.DeploymentConfig["trcsha256"].(string)) > 0 {
-				pluginToolConfig["trcsha256"] = trcshDriverConfigBase.DriverConfig.DeploymentConfig["trcsha256"]
+			if trcshDriverConfigBase.DriverConfig.DeploymentConfig != nil && (*trcshDriverConfigBase.DriverConfig.DeploymentConfig)["trcsha256"] != nil && len((*trcshDriverConfigBase.DriverConfig.DeploymentConfig)["trcsha256"].(string)) > 0 {
+				pluginToolConfig["trcsha256"] = (*trcshDriverConfigBase.DriverConfig.DeploymentConfig)["trcsha256"]
 			}
 		}
 
@@ -845,12 +937,12 @@ func CommonMain(envPtr *string,
 					}
 					deployRoot = strings.Replace(deployRoot, "{{.trcpathparam}}", pathParam, -1)
 				} else {
-					return errors.New("Unable to replace path placeholder with pathParam.")
+					return errors.New("unable to replace path placeholder with pathParam")
 				}
 			}
 			deployPath = filepath.Join(deployRoot, pluginToolConfig["trccodebundle"].(string))
 
-			if !plugincoreopts.BuildOptions.IsPluginHardwired() {
+			if eUtils.IsWindows() || !plugincoreopts.BuildOptions.IsPluginHardwired() {
 				fmt.Fprintf(os.Stderr, "Deploying image to: %s\n", deployPath)
 				if _, err = os.Stat(deployRoot); err != nil && !os.IsPermission(err) {
 					err = os.MkdirAll(deployRoot, 0o700)
@@ -916,7 +1008,7 @@ func CommonMain(envPtr *string,
 			}
 			return errors.New(errMessage)
 		}
-		if ptcsha256, ok := pluginToolConfig["trcsha256"]; ok && kernelopts.BuildOptions.IsKernel() {
+		if ptcsha256, ok := pluginToolConfig["trcsha256"]; ok && isRunnableKernelPlugin {
 			trcshDriverConfigBase.DriverConfig.CoreConfig.Log.Println("Starting verification of plugin module.")
 			h := sha256.New()
 			pathToSO := hive.LoadPluginPath(trcshDriverConfigBase.DriverConfig, pluginToolConfig)
@@ -948,8 +1040,10 @@ func CommonMain(envPtr *string,
 						trcshDriverConfigBase.DriverConfig.CoreConfig.Log.Printf("Tried to redeploy same failed plugin: %s\n", *pluginNamePtr)
 						// do we want to remove from available services???
 					} else {
-						if s, ok := pluginToolConfig["trctype"].(string); ok && (s == "trcshpluginservice" || s == "trcflowpluginservice") {
-							pluginHandler.LoadPluginMod(trcshDriverConfigBase.DriverConfig, pathToSO)
+						if pluginToolConfig != nil {
+							if s, ok := pluginToolConfig["trctype"].(string); ok && (s == "trcshpluginservice" || s == "trcflowpluginservice" || s == "trcshcmdtoolplugin") {
+								pluginHandler.LoadPluginMod(trcshDriverConfigBase.DriverConfig, pathToSO)
+							}
 						}
 						pluginHandler.Signature = sha
 					}
@@ -1258,7 +1352,7 @@ func CommonMain(envPtr *string,
 			fmt.Fprintln(os.Stderr, "Incorrect trcplgtool utilization")
 			return err
 		}
-	} else if *pluginservicestartPtr && kernelopts.BuildOptions.IsKernel() {
+	} else if *pluginservicestartPtr && (isRunnableKernelPlugin || isInternalKernelPlugin) {
 		if pluginHandler != nil && pluginHandler.State != 2 && kernelPluginHandler != nil {
 			if kernelPluginHandler.ConfigContext == nil || kernelPluginHandler.ConfigContext.ChatReceiverChan == nil {
 				fmt.Fprintf(os.Stderr, "Unable to access chat channel configuration data for %s\n", *pluginNamePtr)
@@ -1271,7 +1365,7 @@ func CommonMain(envPtr *string,
 			fmt.Fprintf(os.Stderr, "Handler not initialized for plugin to start: %s\n", *pluginNamePtr)
 			trcshDriverConfigBase.DriverConfig.CoreConfig.Log.Printf("Handler not initialized for plugin to start: %s\n", *pluginNamePtr)
 		}
-	} else if *pluginservicestopPtr && kernelopts.BuildOptions.IsKernel() {
+	} else if *pluginservicestopPtr && (isRunnableKernelPlugin || isInternalKernelPlugin) {
 		if pluginHandler != nil && pluginHandler.State != 2 {
 			pluginHandler.PluginserviceStop(trcshDriverConfigBase.DriverConfig)
 		} else {

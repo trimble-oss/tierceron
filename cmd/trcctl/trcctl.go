@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/trimble-oss/tierceron-core/v2/buildopts/kernelopts"
+	kernelloadopts "github.com/trimble-oss/tierceron-core/v2/buildopts/kernelopts"
 	"github.com/trimble-oss/tierceron/atrium/buildopts/flowcoreopts"
 	flowcoreloadopts "github.com/trimble-oss/tierceron/atrium/buildopts/flowcoreopts"
 	"github.com/trimble-oss/tierceron/atrium/buildopts/flowopts"
@@ -18,20 +20,18 @@ import (
 	deployloadopts "github.com/trimble-oss/tierceron/buildopts/deployopts"
 	"github.com/trimble-oss/tierceron/buildopts/harbingeropts"
 	harbingerloadopts "github.com/trimble-oss/tierceron/buildopts/harbingeropts"
-	"github.com/trimble-oss/tierceron/buildopts/kernelopts"
-	kernelloadopts "github.com/trimble-oss/tierceron/buildopts/kernelopts"
 	"github.com/trimble-oss/tierceron/buildopts/pluginopts"
 	pluginloadopts "github.com/trimble-oss/tierceron/buildopts/pluginopts"
 	tcloadopts "github.com/trimble-oss/tierceron/buildopts/tcopts"
 	xencryptloadopts "github.com/trimble-oss/tierceron/buildopts/xencryptopts"
 
 	"github.com/trimble-oss/tierceron-core/v2/buildopts/memonly"
-	"github.com/trimble-oss/tierceron-core/v2/buildopts/memprotectopts"
 	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig"
 	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig/cache"
 	"github.com/trimble-oss/tierceron/buildopts"
 	"github.com/trimble-oss/tierceron/buildopts/coreopts"
 	"github.com/trimble-oss/tierceron/buildopts/deployopts"
+	"github.com/trimble-oss/tierceron/buildopts/memprotectopts"
 	"github.com/trimble-oss/tierceron/buildopts/tcopts"
 	"github.com/trimble-oss/tierceron/buildopts/xencryptopts"
 	"github.com/trimble-oss/tierceron/pkg/cli/trcctlbase"
@@ -42,7 +42,10 @@ import (
 // The swiss army knife of tierceron if you will.
 func main() {
 	if memonly.IsMemonly() {
-		memprotectopts.MemProtectInit(nil)
+		if err := memprotectopts.MemProtectInit(nil); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	}
 	testopts.NewOptionsBuilder(testloadopts.LoadOptions())
 	flowopts.NewOptionsBuilder(flowloadopts.LoadOptions())
@@ -75,6 +78,7 @@ func main() {
 			ExitOnFailure: true,
 			IsEditor:      false,
 			TokenCache:    cache.NewTokenCacheEmpty(),
+			CertCache:     cache.NewCertCache(),
 		},
 	}
 

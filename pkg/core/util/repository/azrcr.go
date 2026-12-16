@@ -1,11 +1,9 @@
 //go:build azrcr
-// +build azrcr
 
 package repository
 
 import (
 	"archive/tar"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -14,25 +12,40 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"net"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/containers/azcontainerregistry"
-	"github.com/docker/docker/api/types/filters"
-	"github.com/docker/docker/api/types/image"
-	"github.com/docker/docker/api/types/registry"
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/api/types/registry"
+	"github.com/moby/moby/client"
 
 	"github.com/trimble-oss/tierceron/pkg/utils/config"
 )
+
+// getRegistryName returns the container registry name from the config map.
+// It first checks for "trcaltplugin" and falls back to "trcplugin" if not found.
+func getRegistryName(pluginToolConfig *map[string]any) string {
+	if trcRegistryName, ok := (*pluginToolConfig)["trcaltplugin"].(string); ok && len(trcRegistryName) > 0 {
+		return trcRegistryName
+	}
+	if trcPlugin, ok := (*pluginToolConfig)["trcplugin"].(string); ok {
+		return trcPlugin
+	}
+	return ""
+}
 
 func getImageSHA(driverConfig *config.DriverConfig, svc *azidentity.ClientSecretCredential, pluginToolConfig map[string]any) error {
 	err := ValidateRepository(driverConfig, pluginToolConfig)
 	if err != nil {
 		return err
 	}
+
+	registryName := getRegistryName(&pluginToolConfig)
 
 	client, err := azcontainerregistry.NewClient(
 		pluginToolConfig["acrrepository"].(string),
@@ -43,7 +56,7 @@ func getImageSHA(driverConfig *config.DriverConfig, svc *azidentity.ClientSecret
 	}
 	ctx := context.Background()
 	latestTag := ""
-	pager := client.NewListTagsPager(pluginToolConfig["trcplugin"].(string), &azcontainerregistry.ClientListTagsOptions{
+	pager := client.NewListTagsPager(registryName, &azcontainerregistry.ClientListTagsOptions{
 		MaxNum:  to.Ptr[int32](1),
 		OrderBy: to.Ptr(azcontainerregistry.ArtifactTagOrderByLastUpdatedOnDescending),
 	})
@@ -55,7 +68,7 @@ foundTag:
 			return err
 		}
 		for _, v := range page.Tags {
-			latestTag = *v.Name //Always only returns 1 tag due to MaxNum being set
+			latestTag = *v.Name // Always only returns 1 tag due to MaxNum being set
 			if latestTag != "" {
 				break foundTag
 			}
@@ -63,7 +76,7 @@ foundTag:
 	}
 
 	// Get manifest
-	manifestRes, err := client.GetManifest(ctx, pluginToolConfig["trcplugin"].(string), latestTag, &azcontainerregistry.ClientGetManifestOptions{Accept: to.Ptr(string(azcontainerregistry.ContentTypeApplicationVndDockerDistributionManifestV2JSON))})
+	manifestRes, err := client.GetManifest(ctx, registryName, latestTag, &azcontainerregistry.ClientGetManifestOptions{Accept: to.Ptr(string(azcontainerregistry.ContentTypeApplicationVndDockerDistributionManifestV2JSON))})
 	if err != nil {
 		driverConfig.CoreConfig.Log.Printf("failed to get manifest: %v", err)
 		return err
@@ -97,7 +110,7 @@ foundTag:
 	for i := len(layers) - 1; i >= 0; i-- {
 		if layer, layerOk := layers[i].(map[string]any)["digest"]; layerOk {
 			if layerD, ok := layer.(string); ok {
-				sha256, shaErr := GetImageShaFromLayer(blobClient, pluginToolConfig["trcplugin"].(string), layerD, pluginToolConfig)
+				sha256, shaErr := GetImageShaFromLayer(blobClient, registryName, layerD, pluginToolConfig, driverConfig.CoreConfig.Log)
 				if shaErr != nil {
 					return errors.New("Failed to load image sha from layer:" + shaErr.Error())
 				}
@@ -123,9 +136,29 @@ foundTag:
 	return nil
 }
 
-func GetImageShaFromLayer(blobClient *azcontainerregistry.BlobClient, name string, digest string, pluginToolConfig map[string]any) (string, error) {
-	configRes, err := blobClient.GetBlob(context.Background(), name, digest, nil)
-	if err != nil {
+func GetImageShaFromLayer(blobClient *azcontainerregistry.BlobClient, name string, digest string, pluginToolConfig map[string]any, logger *log.Logger) (string, error) {
+	maxRetries := 3
+	retryDelay := 2 * time.Second
+
+	var configRes azcontainerregistry.BlobClientGetBlobResponse
+	var err error
+
+	// Retry GetBlob operation on timeout
+	for attempt := 1; attempt <= maxRetries; attempt++ {
+		configRes, err = blobClient.GetBlob(context.Background(), name, digest, nil)
+		if err == nil {
+			break
+		}
+
+		// Check if error is timeout related
+		if isTimeoutError(err) {
+			if attempt < maxRetries {
+				logger.Printf("GetBlob attempt %d/%d failed with timeout, retrying in %v: %v\n", attempt, maxRetries, retryDelay, err)
+				time.Sleep(retryDelay)
+				retryDelay *= 2 // Exponential backoff
+				continue
+			}
+		}
 		return "", errors.New("Failed to get config:" + err.Error())
 	}
 	writingFile := false
@@ -136,7 +169,39 @@ writeToFile:
 		return "", errors.New("Failed to create validation reader" + readErr.Error())
 	}
 
-	gzipReader, gUnZipError := gzip.NewReader(reader)
+	var layerData []byte
+	var configErr error
+
+	// Retry ReadAll operation on timeout
+	for attempt := 1; attempt <= maxRetries; attempt++ {
+		layerData, configErr = io.ReadAll(reader)
+		if configErr == nil {
+			break
+		}
+
+		// Check if error is timeout related
+		if isTimeoutError(configErr) {
+			if attempt < maxRetries {
+				logger.Printf("ReadAll attempt %d/%d failed with timeout, retrying in %v: %v\n", attempt, maxRetries, retryDelay, configErr)
+				time.Sleep(retryDelay)
+				retryDelay *= 2 // Exponential backoff
+
+				// Need to re-fetch the blob to get a fresh reader
+				configRes, err = blobClient.GetBlob(context.Background(), name, digest, nil)
+				if err != nil {
+					return "", errors.New("Failed to get config on retry:" + err.Error())
+				}
+				reader, readErr = azcontainerregistry.NewDigestValidationReader(digest, configRes.BlobData)
+				if readErr != nil {
+					return "", errors.New("Failed to create validation reader on retry:" + readErr.Error())
+				}
+				continue
+			}
+		}
+		return "", errors.New("Failed to read config data:" + configErr.Error())
+	}
+
+	pluginTarredData, gUnZipError := gUnZipData(&layerData)
 	if gUnZipError != nil {
 		return "", errors.New("gunzip failed")
 	}
@@ -217,7 +282,7 @@ func PushImage(driverConfig *config.DriverConfig, pluginToolConfig map[string]an
 		}
 	}
 
-	dockerCli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	dockerCli, err := client.New(client.FromEnv)
 	if err != nil {
 		return errors.New("failed to create Docker client: " + err.Error())
 	}
@@ -234,19 +299,17 @@ func PushImage(driverConfig *config.DriverConfig, pluginToolConfig map[string]an
 	// If we're building our image, it doesn't necessarily exist on remote
 	// and either way, we don't need to pull it.
 	if len(pluginToolConfig["buildImagePtr"].(string)) == 0 {
-		summary, err := dockerCli.ImageList(context.Background(), image.ListOptions{
-			Filters: filters.NewArgs(filters.Arg("reference", sourceName)),
+		summary, err := dockerCli.ImageList(context.Background(), client.ImageListOptions{
+			Filters: make(client.Filters).Add("reference", sourceName),
 		})
-
 		if err != nil {
 			return errors.New("Failed to list existing images: " + err.Error())
 		}
 
-		if len(summary) == 0 {
+		if len(summary.Items) == 0 {
 			driverConfig.CoreConfig.Log.Printf("Pulling %v from remote\n", sourceName)
 			sourceName = repo + "/" + sourceName
-			err = pullQualifiedName(*dockerCli, driverConfig, pluginToolConfig, sourceName)
-
+			err = pullQualifiedName(dockerCli, driverConfig, pluginToolConfig, sourceName)
 			if err != nil {
 				driverConfig.CoreConfig.Log.Printf("Failed to pull image %v from remote, is this image built and pushed?", sourceName)
 				return err
@@ -258,13 +321,13 @@ func PushImage(driverConfig *config.DriverConfig, pluginToolConfig map[string]an
 
 	for _, alias := range aliases {
 		qualifiedAlias := repo + "/" + alias // Prepend repo URL to all aliases
-		err = dockerCli.ImageTag(context.Background(), sourceName, qualifiedAlias)
+		_, err = dockerCli.ImageTag(context.Background(), client.ImageTagOptions{Source: sourceName, Target: qualifiedAlias})
 		if err != nil {
 			driverConfig.CoreConfig.Log.Printf("Failed to tag image to %v: %v\n", qualifiedAlias, err)
 			return err
 		}
 
-		pushQualifiedName(*dockerCli, driverConfig, pluginToolConfig, qualifiedAlias)
+		pushQualifiedName(dockerCli, driverConfig, pluginToolConfig, qualifiedAlias)
 		deleteDockerImage(qualifiedAlias) // Remove registry-tagged image
 	}
 
@@ -272,7 +335,7 @@ func PushImage(driverConfig *config.DriverConfig, pluginToolConfig map[string]an
 	return nil
 }
 
-func pullQualifiedName(dockerCli client.Client, driverConfig *config.DriverConfig, pluginToolConfig map[string]any, qualifiedName string) error {
+func pullQualifiedName(dockerCli *client.Client, driverConfig *config.DriverConfig, pluginToolConfig map[string]any, qualifiedName string) error {
 	authConfig := registry.AuthConfig{
 		Username: pluginToolConfig["azureClientId"].(string),
 		Password: pluginToolConfig["azureClientSecret"].(string),
@@ -283,10 +346,9 @@ func pullQualifiedName(dockerCli client.Client, driverConfig *config.DriverConfi
 		return err
 	}
 	authStr := base64.URLEncoding.EncodeToString(encodedJSON)
-	pullResponse, err := dockerCli.ImagePull(context.Background(), qualifiedName, image.PullOptions{
+	pullResponse, err := dockerCli.ImagePull(context.Background(), qualifiedName, client.ImagePullOptions{
 		RegistryAuth: authStr,
 	})
-
 	if err != nil {
 		driverConfig.CoreConfig.Log.Printf("Failed to pull image from ACR: %v\n", err)
 		return err
@@ -303,7 +365,7 @@ func pullQualifiedName(dockerCli client.Client, driverConfig *config.DriverConfi
 	return nil
 }
 
-func pushQualifiedName(dockerCli client.Client, driverConfig *config.DriverConfig, pluginToolConfig map[string]any, qualifiedName string) error {
+func pushQualifiedName(dockerCli *client.Client, driverConfig *config.DriverConfig, pluginToolConfig map[string]any, qualifiedName string) error {
 	authConfig := registry.AuthConfig{
 		Username: pluginToolConfig["azureClientId"].(string),
 		Password: pluginToolConfig["azureClientSecret"].(string),
@@ -315,7 +377,7 @@ func pushQualifiedName(dockerCli client.Client, driverConfig *config.DriverConfi
 	}
 	authStr := base64.URLEncoding.EncodeToString(encodedJSON)
 
-	pushResponse, err := dockerCli.ImagePush(context.Background(), qualifiedName, image.PushOptions{
+	pushResponse, err := dockerCli.ImagePush(context.Background(), qualifiedName, client.ImagePushOptions{
 		RegistryAuth: authStr,
 	})
 	if err != nil {
@@ -336,12 +398,12 @@ func pushQualifiedName(dockerCli client.Client, driverConfig *config.DriverConfi
 
 func deleteDockerImage(imageName string) error {
 	ctx := context.Background()
-	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	cli, err := client.New(client.FromEnv)
 	if err != nil {
 		return err
 	}
 
-	_, err = cli.ImageRemove(ctx, imageName, image.RemoveOptions{
+	_, err = cli.ImageRemove(ctx, imageName, client.ImageRemoveOptions{
 		Force:         true,
 		PruneChildren: true,
 	})
@@ -360,4 +422,29 @@ func ValidateRepository(driverConfig *config.DriverConfig, pluginToolConfig map[
 	}
 
 	return nil
+}
+
+// isTimeoutError checks if the error is a timeout or connection-related error
+func isTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	// Check for common timeout and connection error patterns
+	errStr := err.Error()
+	if strings.Contains(errStr, "timeout") ||
+		strings.Contains(errStr, "Timeout") ||
+		strings.Contains(errStr, "timed out") ||
+		strings.Contains(errStr, "connection reset") ||
+		strings.Contains(errStr, "connection refused") ||
+		strings.Contains(errStr, "EOF") {
+		return true
+	}
+
+	// Check for net.Error timeout
+	if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+		return true
+	}
+
+	return false
 }
