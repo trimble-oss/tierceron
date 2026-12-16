@@ -9,15 +9,18 @@ import (
 	"log"
 	"math/rand"
 	"os"
+	"strings"
 	"time"
 
+	"github.com/trimble-oss/tierceron-core/v2/buildopts/kernelopts"
 	"github.com/trimble-oss/tierceron/buildopts/coreopts"
 	"github.com/trimble-oss/tierceron/pkg/utils"
 	"google.golang.org/grpc/credentials"
 )
 
 const (
-	ServCertLocal = "./serv_cert.pem"
+	ServCertLocal       = "./serv_cert.pem"
+	ServCertLocalTrcshz = "/usr/local/trcshz/serv_cert.pem"
 )
 
 var (
@@ -38,6 +41,11 @@ func InitRoot() {
 func ReadServerCert(certName string, drone ...*bool) ([]byte, error) {
 	var err error
 	if len(certName) == 0 {
+		if kernelopts.BuildOptions.IsKernelZ() {
+			if _, err = os.Stat(ServCertLocalTrcshz); err == nil {
+				return os.ReadFile(ServCertLocalTrcshz)
+			}
+		}
 		if _, err = os.Stat(ServCertLocal); err == nil && (utils.IsWindows() || (len(drone) > 0 && *drone[0])) {
 			return os.ReadFile(ServCertLocal)
 		}
@@ -59,6 +67,9 @@ func GetTlsConfigFromCertBytes(certBytes []byte) (*tls.Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	if rootCertPool == nil {
+		rootCertPool = x509.NewCertPool()
+	}
 	if ok := rootCertPool.AppendCertsFromPEM(certBytes); !ok {
 		return nil, errors.New("couldn't append certs to root")
 	}
@@ -69,7 +80,8 @@ func GetTlsConfigFromCertBytes(certBytes []byte) (*tls.Config, error) {
 	// }
 	// clientCert = append(clientCert, certs)
 	return &tls.Config{
-		RootCAs: rootCertPool,
+		RootCAs:    rootCertPool,
+		MinVersion: tls.VersionTLS12,
 		//		Certificates: clientCert,
 	}, nil
 }
@@ -84,17 +96,95 @@ func GetTlsConfig(certName string) (*tls.Config, error) {
 	return GetTlsConfigFromCertBytes(pem)
 }
 
+func GetTransportCredentialsFromCertBytes(certBytes []byte, insecureSkipVerify bool, serverName string) (credentials.TransportCredentials, error) {
+	tlsConfig, err := GetTlsConfigFromCertBytes(certBytes)
+	if err != nil {
+		return nil, err
+	}
+	tlsConfig.InsecureSkipVerify = insecureSkipVerify
+	if len(serverName) > 0 {
+		tlsConfig.ServerName = serverName
+	}
+	return credentials.NewTLS(tlsConfig), nil
+}
+
+func parseServerCertificate(certBytes []byte) (*x509.Certificate, error) {
+	var blockTypes []string
+	var firstParseErr error
+	remaining := certBytes
+
+	for len(remaining) > 0 {
+		var certBlock *pem.Block
+		certBlock, remaining = pem.Decode(remaining)
+		if certBlock == nil {
+			break
+		}
+
+		blockTypes = append(blockTypes, certBlock.Type)
+		if certBlock.Type != "CERTIFICATE" {
+			continue
+		}
+
+		cert, err := x509.ParseCertificate(certBlock.Bytes)
+		if err != nil {
+			if firstParseErr == nil {
+				firstParseErr = err
+			}
+			continue
+		}
+
+		return cert, nil
+	}
+
+	if len(blockTypes) == 0 {
+		return nil, errors.New("failed to decode any PEM blocks from server cert")
+	}
+	if firstParseErr != nil {
+		return nil, fmt.Errorf("failed to parse CERTIFICATE block from server cert; pem block types: %s; first parse error: %w", strings.Join(blockTypes, ", "), firstParseErr)
+	}
+
+	return nil, fmt.Errorf("found no CERTIFICATE PEM block in server cert; pem block types: %s", strings.Join(blockTypes, ", "))
+}
+
+func getLoopBackServerName(cert *x509.Certificate) (string, error) {
+	wildcardDNSName := ""
+	for _, dnsName := range cert.DNSNames {
+		dnsName = strings.TrimSpace(dnsName)
+		if len(dnsName) == 0 {
+			continue
+		}
+		if !strings.Contains(dnsName, "*") {
+			return dnsName, nil
+		}
+		if len(wildcardDNSName) == 0 {
+			wildcardDNSName = dnsName
+		}
+	}
+
+	if len(wildcardDNSName) > 0 {
+		return wildcardDNSName, nil
+	}
+
+	for _, ipAddr := range cert.IPAddresses {
+		if ipAddr.String() == "127.0.0.1" {
+			return "127.0.0.1", nil
+		}
+	}
+
+	return "", errors.New("failed to derive loopback server name from cert SANs")
+}
+
 func initCertificates() {
 	rand.Seed(time.Now().UnixNano())
 	mashupCertBytes, err := ReadServerCert("")
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "Cert read failure.")
+		if !kernelopts.BuildOptions.IsKernelZ() && !kernelopts.BuildOptions.IsKernel() {
+			fmt.Fprintln(os.Stderr, "Service cert setup failure.")
+		}
 		return
 	}
 
-	mashupBlock, _ := pem.Decode([]byte(mashupCertBytes))
-
-	mashupClientCert, parseErr := x509.ParseCertificate(mashupBlock.Bytes)
+	mashupClientCert, parseErr := parseServerCertificate(mashupCertBytes)
 	if parseErr != nil {
 		fmt.Fprintln(os.Stderr, "Cert parse read failure.")
 		return
@@ -113,23 +203,48 @@ func GetTransportCredentials(insecureSkipVerify bool, drone ...*bool) (credentia
 	return GetTransportCredentialsByCert(insecureSkipVerify, &serverName, &tls.Certificate{Certificate: [][]byte{mashupKeyBytes}})
 }
 
+func GetLoopBackTransportCredentials(drone ...*bool) (credentials.TransportCredentials, error) {
+	mashupKeyBytes, err := ReadServerCert("", drone...)
+	if err != nil {
+		return nil, err
+	}
+
+	serverCert, err := parseServerCertificate(mashupKeyBytes)
+	if err != nil {
+		return nil, err
+	}
+
+	serverName, err := getLoopBackServerName(serverCert)
+	if err != nil {
+		return nil, err
+	}
+
+	return GetTransportCredentialsFromCertBytes(mashupKeyBytes, false, serverName)
+}
+
 func GetTransportCredentialsByCert(insecureSkipVerify bool, serverName *string, cert *tls.Certificate) (credentials.TransportCredentials, error) {
 	if utils.RefLength(serverName) > 0 {
 		return credentials.NewTLS(&tls.Config{
-			ServerName: *serverName,
-			Certificates: []tls.Certificate{
-				*cert,
-			},
+			ServerName:         *serverName,
+			Certificates:       []tls.Certificate{*cert},
 			InsecureSkipVerify: insecureSkipVerify,
+			MinVersion:         tls.VersionTLS12,
 		}), nil
 	} else {
 		return credentials.NewTLS(&tls.Config{
-			Certificates: []tls.Certificate{
-				*cert,
-			},
+			Certificates:       []tls.Certificate{*cert},
 			InsecureSkipVerify: insecureSkipVerify,
+			MinVersion:         tls.VersionTLS12,
 		}), nil
 	}
+}
+
+func GetServerCredentialsFromPEM(certPEM []byte, keyPEM []byte, insecureSkipVerify bool) (credentials.TransportCredentials, error) {
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return nil, err
+	}
+	return GetTransportCredentialsByCert(insecureSkipVerify, nil, &cert)
 }
 
 func GetServerCredentials(insecureSkipVerify bool, logger *log.Logger) (credentials.TransportCredentials, error) {

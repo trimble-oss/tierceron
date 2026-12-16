@@ -1,28 +1,32 @@
 REM Installation instructions:
-REM 1. This script expects the following files in the same directory as itself:
+REM 1. This script copies the following files from the configured share (trcDeploySharePath):
 REM   - nssm.exe
 REM   - serv_cert.pem
 REM   - trcsh.exe
-REM 2. Copy this script alongside the above files into the Windows machine you wish to deploy it on
+REM   If the share is unreachable, local copies placed next to this script are used instead.
+REM 2. Copy this script onto the Windows machine you wish to deploy on
 REM 3. Run this script as administrator (Right Click -> Run as Administrator)
 REM 4. Answer the prompts as needed.
 REM 5. The script should complete successfully, moving the above files and opening File Explorer at the install directory.
 REM 6. Verify the TrcAgent is running successfully by examining the log file.
+REM Authentication: trcDeployAgentRole must contain the AppRole role ID and secret ID separated by a colon.
+REM The role is placed in machine env only. After reboot, the service reads it, stores the credential
+REM in its own account's Credential Manager, and clears AGENT_ROLE from machine env (setx UNSET).
+REM If the first start fails with stale environment, reboot; the role never appears in service parameters.
 
 @echo off
 @setlocal enableextensions
-@cd /d "%~dp0"
 
 echo Installing agent...
-set /p "environment=What environment is this? (dev/QA) "
+set /p "environment=What environment is this? (dev/QA/RQA) "
 
 if not defined environment (
   echo "No environment specified. exiting"
   goto :exit
 )
 
-if "%environment%" NEQ "dev" if "%environment%" NEQ "QA" (
-  echo "Invalid environment. Expected dev or QA, got %environment%"
+if "%environment%" NEQ "dev" if "%environment%" NEQ "QA" if "%environment%" NEQ "RQA" (
+  echo "Invalid environment. Expected dev, QA or RQA, got %environment%"
   goto :exit
 )
 
@@ -32,7 +36,7 @@ set combined=%environment%-%index%
 echo Constructed environment: %combined%
 
 setx /M AGENT_ENV "%combined%"
-setx /M AGENT_TOKEN "{{.trcDeployAgentToken}}"
+setx /M AGENT_ROLE "{{.trcDeployAgentRole}}"
 setx /M DEPLOYMENTS-%index% "{{.trcDeployDeployments}}"
 setx /M VAULT_ADDR "{{.trcDeployVaultAddr}}"
 
@@ -40,6 +44,12 @@ echo Creating TrcDeploy directory
 set startDir="{{.trcDeployStartDirectory}}"
 set startDirTrailing=%startDir:~0,-1%
 mkdir %startDir%
+
+echo Copying installation files from share...
+for %%f in (trcsh.exe serv_cert.pem nssm.exe) do (
+  copy /Y "{{.trcDeploySharePath}}\%%f" . >nul
+  if errorlevel 1 echo Could not copy %%f from share, will use a local copy if present.
+)
 
 if exist .\trcsh.exe (
   echo Detected trcsh.exe in same dir, moving to install folder...
@@ -63,14 +73,32 @@ if exist .\nssm.exe (
 
   if exist %startDirTrailing%\nssm.exe" (
     echo Installing service
-    %startDirTrailing%\nssm.exe" install TrcDeploy "trcsh.exe"
+    %startDirTrailing%\nssm.exe" install TrcDeploy %startDirTrailing%\trcsh.exe"
     %startDirTrailing%\nssm.exe" set TrcDeploy AppDirectory %startDir%
     %startDirTrailing%\nssm.exe" set TrcDeploy AppParameters "-env=%combined%"
+    REM Start at boot; the script itself never starts the service.
+    %startDirTrailing%\nssm.exe" set TrcDeploy Start SERVICE_AUTO_START
+    REM AGENT_ROLE is intentionally not set here: the service inherits it from machine env after
+    REM a reboot, migrates it to its own account's Credential Manager, then scrubs the machine env.
+    %startDirTrailing%\nssm.exe" set TrcDeploy AppEnvironmentExtra "AGENT_ENV=%combined%" "DEPLOYMENTS-%index%={{.trcDeployDeployments}}" "VAULT_ADDR={{.trcDeployVaultAddr}}"
+    if errorlevel 1 (
+      echo Failed to configure the TrcDeploy service environment.
+      goto :exit
+    )
 
     echo Starting TrcDeploy...
     %startDirTrailing%\nssm.exe" start TrcDeploy
+    if errorlevel 1 (
+      echo Start failed - the service manager likely has a stale environment.
+      echo Reboot to complete installation: TrcDeploy will start automatically,
+      echo store the credential, and clear AGENT_ROLE from machine env.
+    ) else (
+      echo TrcDeploy started; the credential is stored under the service account
+      echo and AGENT_ROLE has been cleared from machine env.
+    )
   ) else (
     echo Error occured when moving...
+    goto :exit
   )
 ) else (
   echo Could not find nssm.exe in same dir, exiting
@@ -80,9 +108,12 @@ if exist .\nssm.exe (
 
 explorer %startDir%
 
-echo Execution finished without problems... removing setup.cmd
-del %0
+REM echo Execution finished without problems... removing setup.cmd
+REM del %0
 
 :exit
+REM End local scope before clearing bootstrap variables from the invoking CMD shell.
+endlocal & set "AGENT_ENV=" & set "AGENT_ROLE=" & set "AGENT_TOKEN=" & set "DEPLOYMENTS-%index%=" & set "VAULT_ADDR="
+
 pause
 

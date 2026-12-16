@@ -1,41 +1,41 @@
+// Package hcore implements the shared Fenestra plugin lifecycle and chat commands.
 package hcore
 
 import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"log"
 	"os"
-	"strconv"
+	"os/exec"
 	"strings"
+	"sync"
 
 	"github.com/trimble-oss/tierceron-core/v2/buildopts/plugincoreopts"
 
-	"github.com/trimble-oss/tierceron-core/v2/core"
 	tccore "github.com/trimble-oss/tierceron-core/v2/core"
 	"github.com/trimble-oss/tierceron-nute-core/mashupsdk"
-	"github.com/trimble-oss/tierceron/atrium/speculatio/fenestra/data"
-	"github.com/trimble-oss/tierceron/atrium/speculatio/fenestra/fenestrabase"
-	"github.com/trimble-oss/tierceron/atrium/vestibulum/hive/plugins/pluginlib" // Update package path as needed
-	"gopkg.in/yaml.v2"
+	"github.com/trimble-oss/tierceron/atrium/vestibulum/hive/plugins/trcfenestra/spirals/data"
 )
 
 var (
 	configContext *tccore.ConfigContext
+	pluginNameVar string
 	sender        chan error
 	serverAddr    *string // another way to do this...
 	dfstat        *tccore.TTDINode
+	viewMu        sync.Mutex
+	viewCmd       *exec.Cmd
 )
 
 var DetailedElements []*mashupsdk.MashupDetailedElement
 
 const (
-	HELLO_CERT  = "./hello.crt"
-	HELLO_KEY   = "./hellokey.key"
-	COMMON_PATH = "./config.yml"
+	HELLO_CERT  = tccore.TRCSHHIVEK_CERT
+	HELLO_KEY   = tccore.TRCSHHIVEK_KEY
+	COMMON_PATH = "config"
 )
 
 const (
@@ -45,22 +45,24 @@ const (
 
 func templateIfy(configKey string) string {
 	if strings.Contains(HELLO_CERT, ".crt") || strings.Contains(HELLO_CERT, ".key") {
-		return fmt.Sprintf("Common/%s.mf.tmpl", configKey[2])
+		return fmt.Sprintf("Common/%s.mf.tmpl", string(configKey[2]))
 	} else {
 		commonBasis := strings.Split(configKey, ".")[1]
 		return commonBasis[1:]
 	}
 }
 
-func receiver(receive_chan *chan core.KernelCmd) {
+func receiverFenestra(receive_chan chan tccore.KernelCmd) {
 	for {
-		event := <-*receive_chan
+		event := <-receive_chan
 		switch {
 		case event.Command == tccore.PLUGIN_EVENT_START:
-			go start(event.PluginName)
+			go configContext.Start(event.PluginName)
 		case event.Command == tccore.PLUGIN_EVENT_STOP:
-			go stop(event.PluginName)
-			sender <- errors.New("hello shutting down")
+			go stop()
+			if sender != nil {
+				sender <- errors.New("fenestra shutting down")
+			}
 			return
 		case event.Command == tccore.PLUGIN_EVENT_STATUS:
 			// TODO
@@ -68,6 +70,78 @@ func receiver(receive_chan *chan core.KernelCmd) {
 
 		default:
 			// TODO
+		}
+	}
+}
+
+func chatReceiver(chatReceiverChan chan *tccore.ChatMsg) {
+	for {
+		event := <-chatReceiverChan
+		switch {
+		case event == nil:
+			continue
+		case event.Name != nil && *event.Name == "SHUTDOWN":
+			viewMu.Lock()
+			if viewCmd != nil {
+				viewCmd.Process.Kill()
+			}
+			viewMu.Unlock()
+			if configContext != nil {
+				configContext.Log.Println("fenestra shutting down message receiver")
+			}
+			return
+		case event.ChatId != nil && *event.ChatId == "tf" && event.Response == nil:
+			response := "Opening Fenestra's g3n environment spirals (dev, QA)."
+			args, valid := event.HookResponse.([]string)
+			if (event.HookResponse != nil && !valid) || len(args) != 0 {
+				response = "Usage: tf"
+			} else {
+				viewMu.Lock()
+				if viewCmd != nil {
+					response = "Fenestra environment spirals are already open."
+				} else {
+					executable := "fenestra"
+					if configContext.Config != nil {
+						if path, ok := (*configContext.Config)["fenestra_path"].(string); ok && path != "" {
+							executable = path
+						}
+					}
+					cmd := exec.Command(executable, "-environments")
+					if configContext.Log != nil {
+						cmd.Stdout = configContext.Log.Writer()
+						cmd.Stderr = configContext.Log.Writer()
+					}
+					if err := cmd.Start(); err != nil {
+						response = fmt.Sprintf("tf: unable to open Fenestra: %v", err)
+					} else {
+						viewCmd = cmd
+						go func() {
+							err := cmd.Wait()
+							viewMu.Lock()
+							viewCmd = nil
+							viewMu.Unlock()
+							if err != nil && configContext.Log != nil {
+								configContext.Log.Printf("Fenestra view exited: %v", err)
+							}
+						}()
+					}
+				}
+				viewMu.Unlock()
+			}
+			if configContext.ChatSenderChan != nil && *configContext.ChatSenderChan != nil {
+				pluginName := "fenestra"
+				*configContext.ChatSenderChan <- &tccore.ChatMsg{
+					Name:      &pluginName,
+					Query:     &[]string{"trcsh"},
+					ChatId:    event.ChatId,
+					RoutingId: event.RoutingId,
+					Response:  &response,
+				}
+			}
+		default:
+			if configContext != nil {
+				configContext.Log.Println("fenestra received chat message")
+			}
 		}
 	}
 }
@@ -105,7 +179,7 @@ func send_dfstat() {
 		send_err(err)
 		return
 	}
-	pluginlib.SendDfStat(configContext, dfsctx, dfstat)
+	tccore.SendDfStat(configContext, dfsctx, dfstat)
 }
 
 func send_err(err error) {
@@ -127,7 +201,7 @@ func send_err(err error) {
 			func(msg string, err error) {
 				configContext.Log.Println(msg, err)
 			})
-		pluginlib.SendDfStat(configContext, dfsctx, dfstat)
+		tccore.SendDfStat(configContext, dfsctx, dfstat)
 	}
 	*configContext.ErrorChan <- err
 }
@@ -137,104 +211,35 @@ func start(pluginName string) {
 		fmt.Fprintln(os.Stderr, "no config context initialized for fenestra")
 		return
 	}
-	var config *map[string]any
-	var configCert []byte
-	var configKey []byte
-	var ok bool
-
-	if config, ok = (*configContext.Config)[COMMON_PATH].(*map[string]any); !ok {
-		configBytes := (*configContext.Config)[COMMON_PATH].([]byte)
-		err := yaml.Unmarshal(configBytes, config)
-		if err != nil {
-			configContext.Log.Println("Missing common configs")
-			send_err(err)
-			return
+	// The GUI is opened only by tf; plugin startup must not block on a window.
+	DetailedElements = data.Environments()
+	go func(cmd_send_chan *chan tccore.KernelCmd) {
+		if cmd_send_chan != nil && *cmd_send_chan != nil {
+			*cmd_send_chan <- tccore.KernelCmd{PluginName: pluginName, Command: tccore.PLUGIN_EVENT_START}
 		}
-	}
-	if configCert, ok = (*configContext.ConfigCerts)[HELLO_CERT]; !ok {
-		if configCert, ok = (*configContext.ConfigCerts)[tccore.TRCSHHIVEK_CERT]; !ok {
-			configContext.Log.Println("Missing config cert")
-			send_err(errors.New("Missing config cert"))
-			return
-		}
-	}
-	if configKey, ok = (*configContext.ConfigCerts)[HELLO_KEY]; !ok {
-		if configKey, ok = (*configContext.ConfigCerts)[tccore.TRCSHHIVEK_CERT]; !ok {
-			configContext.Log.Println("Missing config key")
-			send_err(errors.New("Missing config key"))
-			return
-		}
-	}
-	callerCreds := flag.String("CREDS", "", "Credentials of caller")
-	insecure := flag.Bool("tls-skip-validation", false, "Skip server validation")
-	headless := flag.Bool("headless", false, "Run headless")
-	serverheadless := flag.Bool("serverheadless", false, "Run server completely headless")
-	envPtr := flag.String("env", "QA", "Environment to configure")
-	flag.Parse()
-
-	fenestrabase.CommonMain([]byte{},
-		configCert,
-		configKey,
-		callerCreds,    // For ipc
-		insecure,       // Run server without tls
-		headless,       // fake data
-		serverheadless, // No gui?
-		envPtr)
-
-	if config != nil {
-		if portInterface, ok := (*config)["grpc_server_port"]; ok {
-			var fenestraPort int
-			if port, ok := portInterface.(int); ok {
-				fenestraPort = port
-			} else {
-				var err error
-				fenestraPort, err = strconv.Atoi(portInterface.(string))
-				if err != nil {
-					configContext.Log.Printf("Failed to process server port: %v", err)
-					send_err(err)
-					return
-				}
-			}
-			configContext.Log.Printf("Server listening on :%d\n", fenestraPort)
-			configContext.Log.Println("Starting server")
-
-			go func(cmd_send_chan *chan tccore.KernelCmd) {
-				if cmd_send_chan != nil {
-					*cmd_send_chan <- tccore.KernelCmd{PluginName: pluginName, Command: tccore.PLUGIN_EVENT_START}
-				}
-			}(configContext.CmdSenderChan)
-			dfstat = tccore.InitDataFlow(nil, configContext.ArgosId, false)
-			dfstat.UpdateDataFlowStatistic("System",
-				pluginName,
-				"Start up",
-				"1",
-				1,
-				func(msg string, err error) {
-					configContext.Log.Println(msg, err)
-				})
-			send_dfstat()
-		} else {
-			configContext.Log.Println("Missing config: gprc_server_port")
-			send_err(errors.New("missing config: gprc_server_port"))
-			return
-		}
-	} else {
-		configContext.Log.Println("Missing common configs")
-		send_err(errors.New("missing common configs"))
-		return
-	}
+	}(configContext.CmdSenderChan)
+	dfstat = tccore.InitDataFlow(nil, configContext.ArgosId, false)
+	dfstat.UpdateDataFlowStatistic("System", pluginName, "Start up", "1", 1, func(msg string, err error) {
+		configContext.Log.Println(msg, err)
+	})
+	send_dfstat()
 }
 
-func stop(pluginName string) {
+func stop() {
+	viewMu.Lock()
+	if viewCmd != nil {
+		viewCmd.Process.Kill()
+	}
+	viewMu.Unlock()
 	if configContext != nil {
-		configContext.Log.Println("Healthcheck received shutdown message from kernel.")
+		configContext.Log.Println("Fenestra received shutdown message from kernel.")
 		configContext.Log.Println("Stopping server")
 	}
-	if configContext != nil {
+	if configContext != nil && dfstat != nil {
 		configContext.Log.Println("Stopped server")
 		configContext.Log.Println("Stopped server for fenestra.")
 		dfstat.UpdateDataFlowStatistic("System",
-			pluginName,
+			pluginNameVar,
 			"Shutdown",
 			"0",
 			1, func(msg string, err error) {
@@ -245,25 +250,21 @@ func stop(pluginName string) {
 				}
 			})
 		send_dfstat()
-		*configContext.CmdSenderChan <- tccore.KernelCmd{PluginName: pluginName, Command: tccore.PLUGIN_EVENT_STOP}
+		if configContext.CmdSenderChan != nil && *configContext.CmdSenderChan != nil {
+			*configContext.CmdSenderChan <- tccore.KernelCmd{PluginName: pluginNameVar, Command: tccore.PLUGIN_EVENT_STOP}
+		}
 	}
 	dfstat = nil
 }
 
 func SetConfigContext(cc *tccore.ConfigContext) {
 	configContext = cc
-	// TODO: pull these two from ConfigContext
-	insecure := false
-	headless := false
-
-	if headless {
-		DetailedElements = data.GetHeadlessData(&insecure, configContext.Log)
-	} else {
-		DetailedElements = data.GetData(&insecure, configContext.Log, &configContext.Env)
-	}
+	DetailedElements = data.Environments()
 }
 
-func GetConfigContext(pluginName string) *tccore.ConfigContext { return configContext }
+func GetConfigContext(pluginName string) *tccore.ConfigContext {
+	return configContext
+}
 
 func GetConfigPaths(pluginName string) []string {
 	return []string{
@@ -273,19 +274,34 @@ func GetConfigPaths(pluginName string) []string {
 	}
 }
 
-func PostInit(configContext *tccore.ConfigContext) {
+func PostInit(ctx *tccore.ConfigContext) {
+	configContext = ctx
 	configContext.Start = start
 	sender = *configContext.ErrorChan
-	go receiver(configContext.CmdReceiverChan)
+	go receiverFenestra(*configContext.CmdReceiverChan)
 }
 
 func Init(pluginName string, properties *map[string]any) {
 	var err error
-
-	configContext, err = pluginlib.Init(pluginName, properties, PostInit)
+	pluginNameVar = pluginName
+	configContext, err = tccore.Init(
+		properties,
+		tccore.TRCSHHIVEK_CERT,
+		tccore.TRCSHHIVEK_KEY,
+		COMMON_PATH,
+		"hiveplugin",
+		start,
+		receiverFenestra,
+		chatReceiver,
+	)
 	if err != nil {
-		(*properties)["log"].(*log.Logger).Printf("Initialization error: %v", err)
+		if properties != nil && (*properties)["log"] != nil {
+			(*properties)["log"].(*log.Logger).Printf("Initialization error: %v", err)
+		}
 		return
+	}
+	if configContext.ErrorChan != nil {
+		sender = *configContext.ErrorChan
 	}
 	var certbytes []byte
 	var keybytes []byte
@@ -293,7 +309,7 @@ func Init(pluginName string, properties *map[string]any) {
 		certbytes = cert
 		(*configContext.ConfigCerts)[HELLO_CERT] = certbytes
 	}
-	if key, ok := (*properties)[HELLO_CERT].([]byte); ok && len(key) > 0 {
+	if key, ok := (*properties)[HELLO_KEY].([]byte); ok && len(key) > 0 {
 		keybytes = key
 		(*configContext.ConfigCerts)[HELLO_KEY] = keybytes
 	}
