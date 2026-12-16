@@ -10,11 +10,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/trimble-oss/tierceron-core/v2/buildopts/memonly"
+	"github.com/trimble-oss/tierceron-core/v2/buildopts/memprotectopts"
 	helperkv "github.com/trimble-oss/tierceron/pkg/vaulthelper/kv"
 
 	"github.com/hashicorp/vault/api"
 	"gopkg.in/yaml.v2"
 )
+
+var protectMemory = memprotectopts.MemProtect
 
 // Vault Represents a vault connection for managing the vault's properties
 type Vault struct {
@@ -61,6 +65,12 @@ func NewVaultWithNonlocal(insecure bool, addressPtr *string, env string, newVaul
 		logger.Println("vaultHost: " + *addressPtr)
 		return nil, err
 	}
+	if memonly.IsMemonly() {
+		token := client.Token()
+		if err := protectMemory(nil, &token); err != nil {
+			return nil, err
+		}
+	}
 
 	health, err := client.Sys().Health()
 	if err != nil {
@@ -98,6 +108,12 @@ func (v *Vault) RefreshClient() error {
 			if err != nil {
 				refreshErr = err
 			} else {
+				if memonly.IsMemonly() {
+					token := client.Token()
+					if err := protectMemory(nil, &token); err != nil {
+						return err
+					}
+				}
 				v.client = client
 				return nil
 			}
@@ -111,9 +127,19 @@ func (v *Vault) RefreshClient() error {
 	return refreshErr
 }
 
-// SetToken Stores the access token for this vault
-func (v *Vault) SetToken(token *string) {
+// SetToken protects the access token in memonly builds before replacing it.
+// On protection failure, the existing token remains unchanged.
+func (v *Vault) SetToken(token *string) error {
+	if token == nil {
+		return errors.New("vault token is nil")
+	}
+	if memonly.IsMemonly() {
+		if err := protectMemory(nil, token); err != nil {
+			return err
+		}
+	}
 	v.client.SetToken(*token)
+	return nil
 }
 
 // GetToken Fetches current token from client
@@ -355,6 +381,11 @@ func (v *Vault) InitVault(keyShares int, keyThreshold int) (*KeyTokenWrapper, er
 		fmt.Fprintln(os.Stderr, "There was an error with initializing vault @ "+v.client.Address())
 		return nil, err
 	}
+	if memonly.IsMemonly() {
+		if err := protectMemory(nil, &response.RootToken); err != nil {
+			return nil, err
+		}
+	}
 	// Remove for deployment
 	fmt.Fprintln(os.Stderr, "Vault successfully Init'd")
 	fmt.Fprintln(os.Stderr, "=========================")
@@ -505,19 +536,25 @@ func (v *Vault) CreateTokenFromFile(filename string) (string, error) {
 	yamlErr := yaml.Unmarshal(tokenfile, &tokenRole)
 	if yamlErr == nil {
 		if tokenRole.RoleName != "" {
+			if memonly.IsMemonly() {
+				return v.createLockedClientToken(&token, tokenRole.RoleName)
+			}
 			response, err := v.client.Auth().Token().CreateWithRole(&token, tokenRole.RoleName)
 			if err != nil {
 				return "", err
 			}
-			return response.Auth.ClientToken, err
+			return protectedClientToken(response)
 		}
 	}
 
+	if memonly.IsMemonly() {
+		return v.createLockedClientToken(&token, "")
+	}
 	response, err := v.client.Auth().Token().Create(&token)
 	if err != nil {
 		return "", err
 	}
-	return response.Auth.ClientToken, err
+	return protectedClientToken(response)
 }
 
 // CreateTokenFromMap takes a map and generates a vault token, returning the token
@@ -562,11 +599,26 @@ func (v *Vault) CreateTokenFromMap(data map[string]any) (string, error) {
 		token.Renewable = &renewable
 	}
 
+	if memonly.IsMemonly() {
+		return v.createLockedClientToken(token, "")
+	}
 	response, err := v.client.Auth().Token().Create(token)
-	if response == nil {
+	if err != nil {
 		return "", err
 	}
-	return response.Auth.ClientToken, err
+	return protectedClientToken(response)
+}
+
+func protectedClientToken(response *api.Secret) (string, error) {
+	if response == nil || response.Auth == nil || response.Auth.ClientToken == "" {
+		return "", errors.New("vault response missing client token")
+	}
+	if memonly.IsMemonly() {
+		if err := protectMemory(nil, &response.Auth.ClientToken); err != nil {
+			return "", err
+		}
+	}
+	return response.Auth.ClientToken, nil
 }
 
 // GetStatus checks the health of the vault and retrieves version and status of init/seal
@@ -580,6 +632,122 @@ func (v *Vault) GetStatus() (map[string]any, error) {
 		"sealed":      health.Sealed,
 		"version":     health.Version,
 	}, nil
+}
+
+// JWTLogin authenticates to Vault using a JWT token (from OIDC) and returns a client token
+func (v *Vault) JWTLogin(jwt string, role string) (*string, error) {
+	if memonly.IsMemonly() {
+		return v.lockedJWTLogin(jwt, role)
+	}
+	r := v.client.NewRequest("POST", fmt.Sprintf("/v1/auth/jwt/login"))
+
+	payload := map[string]any{
+		"jwt":  jwt,
+		"role": role,
+	}
+
+	if err := r.SetJSONBody(payload); err != nil {
+		return nil, err
+	}
+
+	response, err := v.client.RawRequest(r)
+	if response != nil && response.Body != nil {
+		defer response.Body.Close()
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	var jsonData map[string]any
+	if err = response.DecodeJSON(&jsonData); err != nil {
+		return nil, err
+	}
+
+	if authData, ok := jsonData["auth"].(map[string]any); ok {
+		if token, ok := authData["client_token"].(string); ok {
+			return &token, nil
+		}
+		return nil, fmt.Errorf("error parsing response for key 'auth.client_token'")
+	}
+
+	return nil, fmt.Errorf("error parsing response for key 'auth'")
+}
+
+// EnableJWT enables the JWT/OIDC auth method
+func (v *Vault) EnableJWT() error {
+	sys := v.client.Sys()
+	err := sys.EnableAuthWithOptions("jwt", &api.EnableAuthOptions{
+		Type:        "jwt",
+		Description: "JWT/OIDC authentication",
+	})
+	return err
+}
+
+// JWTConfigOptions holds configuration for JWT/OIDC auth method
+type JWTConfigOptions struct {
+	OIDCDiscoveryURL string            `json:"oidc_discovery_url,omitempty"`
+	OIDCClientID     string            `json:"oidc_client_id,omitempty"`
+	OIDCClientSecret string            `json:"oidc_client_secret,omitempty"`
+	DefaultRole      string            `json:"default_role,omitempty"`
+	BoundIssuer      string            `json:"bound_issuer,omitempty"`
+	JWKSCACert       string            `json:"jwks_ca_cert,omitempty"`
+	ProviderConfig   map[string]string `json:"provider_config,omitempty"`
+}
+
+// ConfigureJWT configures the JWT/OIDC auth method with OIDC discovery
+func (v *Vault) ConfigureJWT(options *JWTConfigOptions) error {
+	r := v.client.NewRequest("POST", "/v1/auth/jwt/config")
+	if err := r.SetJSONBody(options); err != nil {
+		return err
+	}
+
+	response, err := v.client.RawRequest(r)
+	if response != nil && response.Body != nil {
+		defer response.Body.Close()
+	}
+	return err
+}
+
+// JWTRoleOptions holds configuration for a JWT role
+type JWTRoleOptions struct {
+	RoleType        string            `json:"role_type,omitempty"` // "jwt" or "oidc"
+	BoundAudiences  []string          `json:"bound_audiences,omitempty"`
+	BoundSubject    string            `json:"bound_subject,omitempty"`
+	BoundClaims     map[string]any    `json:"bound_claims,omitempty"`
+	ClaimMappings   map[string]string `json:"claim_mappings,omitempty"`
+	UserClaim       string            `json:"user_claim,omitempty"`
+	GroupsClaim     string            `json:"groups_claim,omitempty"`
+	Policies        []string          `json:"policies,omitempty"`
+	TTL             string            `json:"ttl,omitempty"`
+	MaxTTL          string            `json:"max_ttl,omitempty"`
+	Period          string            `json:"period,omitempty"`
+	TokenBoundCIDRs []string          `json:"token_bound_cidrs,omitempty"`
+}
+
+// CreateJWTRole creates a new JWT role with the given options
+func (v *Vault) CreateJWTRole(roleName string, options *JWTRoleOptions) error {
+	r := v.client.NewRequest("POST", fmt.Sprintf("/v1/auth/jwt/role/%s", roleName))
+	if err := r.SetJSONBody(options); err != nil {
+		return err
+	}
+
+	response, err := v.client.RawRequest(r)
+	if response != nil && response.Body != nil {
+		defer response.Body.Close()
+	}
+	return err
+}
+
+// DeleteJWTRole deletes a JWT role
+func (v *Vault) DeleteJWTRole(roleName string) error {
+	r := v.client.NewRequest("DELETE", fmt.Sprintf("/v1/auth/jwt/role/%s", roleName))
+
+	response, err := v.client.RawRequest(r)
+	if response != nil && response.Body != nil {
+		defer response.Body.Close()
+	}
+	return err
 }
 
 // Proper shutdown of modifier.

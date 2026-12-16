@@ -7,12 +7,13 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"runtime/debug"
 	"strings"
 
+	"github.com/trimble-oss/tierceron-core/v2/buildopts/kernelopts"
 	memonly "github.com/trimble-oss/tierceron-core/v2/buildopts/memonly"
-	"github.com/trimble-oss/tierceron-core/v2/buildopts/memprotectopts"
 	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig"
 	prod "github.com/trimble-oss/tierceron-core/v2/prod"
 	"github.com/trimble-oss/tierceron/atrium/buildopts/flowcoreopts"
@@ -24,7 +25,7 @@ import (
 	"github.com/trimble-oss/tierceron/buildopts/coreopts"
 	"github.com/trimble-oss/tierceron/buildopts/deployopts"
 	"github.com/trimble-oss/tierceron/buildopts/harbingeropts"
-	"github.com/trimble-oss/tierceron/buildopts/kernelopts"
+	"github.com/trimble-oss/tierceron/buildopts/memprotectopts"
 	"github.com/trimble-oss/tierceron/buildopts/tcopts"
 	"github.com/trimble-oss/tierceron/buildopts/xencryptopts"
 	tiercerontls "github.com/trimble-oss/tierceron/pkg/tls"
@@ -33,16 +34,14 @@ import (
 	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/vault/api"
 	"github.com/hashicorp/vault/sdk/plugin"
-	"golang.org/x/sys/unix"
 )
 
 func main() {
 	executableName := os.Args[0]
 	if memonly.IsMemonly() {
-		mLockErr := unix.Mlockall(unix.MCL_CURRENT | unix.MCL_FUTURE)
-		if mLockErr != nil {
-			fmt.Fprintln(os.Stderr, mLockErr)
-			os.Exit(-1)
+		if err := memprotectopts.MemProtectInit(nil); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
 		}
 	}
 	buildopts.NewOptionsBuilder(buildopts.LoadOptions())
@@ -80,7 +79,6 @@ func main() {
 	}()
 
 	factory.Init(buildopts.BuildOptions.ProcessPluginEnvConfig, flumen.BootFlowMachine, true, logger)
-	memprotectopts.MemProtectInit(logger)
 
 	apiClientMeta := api.PluginAPIClientMeta{}
 	flags := apiClientMeta.FlagSet()
@@ -109,10 +107,21 @@ func main() {
 	var tlsProviderOverrideFunc func() (*tls.Config, error)
 	if localopts.IsLocal() {
 		tlsProviderOverrideFunc = func() (*tls.Config, error) {
+			// Patch http.DefaultClient to enforce FIPS during token unwrap
+			if transport, ok := http.DefaultClient.Transport.(*http.Transport); ok {
+				if transport.TLSClientConfig == nil {
+					transport.TLSClientConfig = &tls.Config{}
+				}
+				transport.TLSClientConfig.MinVersion = tls.VersionTLS12
+			}
 			logger.Print("Tls providing...")
 			tlsConfigProvidedConfig, err := tlsProviderFunc()
 			if err != nil {
 				return nil, err
+			}
+			// Enforce FIPS 140-3 settings on returned config
+			if tlsConfigProvidedConfig != nil {
+				tlsConfigProvidedConfig.MinVersion = tls.VersionTLS12
 			}
 			logger.Print("Tls provider...")
 			logger.Print("Tls provide local...")
@@ -135,7 +144,24 @@ func main() {
 			return tlsConfigProvidedConfig, nil
 		}
 	} else {
-		tlsProviderOverrideFunc = tlsProviderFunc
+		// Non-local: wrap the provider to enforce FIPS 140-3 settings
+		tlsProviderOverrideFunc = func() (*tls.Config, error) {
+			// Patch http.DefaultClient to enforce FIPS during token unwrap
+			if transport, ok := http.DefaultClient.Transport.(*http.Transport); ok {
+				if transport.TLSClientConfig == nil {
+					transport.TLSClientConfig = &tls.Config{}
+				}
+				transport.TLSClientConfig.MinVersion = tls.VersionTLS12
+			}
+			cfg, err := tlsProviderFunc()
+			if err != nil {
+				return nil, err
+			}
+			if cfg != nil {
+				cfg.MinVersion = tls.VersionTLS12
+			}
+			return cfg, nil
+		}
 	}
 
 	logger.Print("Starting server...")

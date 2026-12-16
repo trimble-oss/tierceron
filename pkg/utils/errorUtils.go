@@ -2,6 +2,7 @@ package utils
 
 import (
 	"errors"
+	"flag"
 	"fmt"
 	"log"
 	"os"
@@ -245,6 +246,7 @@ func LogErrorAndSafeExit(config *coreconfig.CoreConfig, err error, code int) err
 
 // LogSyncAndExit synchronizes logger output and exits with the specified exit code
 func LogSyncAndExit(logger *log.Logger, message string, exitCode int) {
+	// Restore terminal to normal state before exiting
 	fmt.Fprintln(os.Stderr, message)
 	if logger != nil {
 		logger.Printf("Exit(%d): %s", exitCode, message)
@@ -252,6 +254,8 @@ func LogSyncAndExit(logger *log.Logger, message string, exitCode int) {
 			logWriter.Sync()
 		}
 	}
+
+	exec.Command("stty", "sane").Run() // Reset terminal to sane defaults
 	os.Exit(exitCode)
 }
 
@@ -259,4 +263,17 @@ func SanitizeForLogging(errMsg string) string {
 	errMsgSanitized := strings.ReplaceAll(errMsg, "\n", "")
 	errMsgSanitized = strings.ReplaceAll(errMsgSanitized, "\r", "")
 	return errMsgSanitized
+}
+
+func HasInvalidAddrFlag(flagset *flag.FlagSet) bool {
+	invalid := false
+	flagset.Visit(func(flagValue *flag.Flag) {
+		if flagValue.Name == "addr" && !strings.HasPrefix(flagValue.Value.String(), "https://") {
+			invalid = true
+		}
+	})
+	if invalid {
+		fmt.Fprintln(os.Stderr, "Invalid -addr")
+	}
+	return invalid
 }
