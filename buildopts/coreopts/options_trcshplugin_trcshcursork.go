@@ -1,5 +1,4 @@
-//go:build trcshcursork && !trcshcursoraw
-// +build trcshcursork,!trcshcursoraw
+//go:build trcshcursork && !trcshcursoraw && !trcshcursorbw && !trcshcursorz
 
 package coreopts
 
@@ -22,8 +21,19 @@ func InitPluginConfig(pluginEnvConfig map[string]any) map[string]any {
 		"env":            "dev",
 		"exitOnFailure":  false,
 		"regions":        []string{"west"},
-		"pluginNameList": []string{""},
+		"pluginNameList": []string{},
 		"templatePath":   []string{"trc_templates/TrcVault/Certify/config.yml.tmpl"},
 		"logNamespace":   "cursor-k",
 	}
+}
+
+// IsKubeRunnable returns true if this build variant is allowed to run in Kubernetes/AKS
+func IsKubeRunnable() bool {
+	return true
+}
+
+// GetDefaultDeployments returns a hardwired deployment shard fallback when DEPLOYMENTS is absent.
+// Empty string means no fallback; DEPLOYMENTS must be provided by config/env.
+func GetDefaultDeployments() string {
+	return ""
 }

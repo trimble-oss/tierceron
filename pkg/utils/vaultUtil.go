@@ -19,12 +19,13 @@ import (
 	sys "github.com/trimble-oss/tierceron/pkg/vaulthelper/system"
 )
 
-// isTimout detects if the err is a timeout.
-func isTimeout(err error) bool {
+// isRetryable detects if the err is retryable (timeout or connection issue).
+func isRetryable(err error) bool {
 	if err == nil {
 		return false
 	}
 
+	// Check for timeout errors
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return true
@@ -35,9 +36,22 @@ func isTimeout(err error) bool {
 	}
 
 	errStr := err.Error()
-	return strings.Contains(errStr, "timeout") ||
+	// Timeout-related errors
+	if strings.Contains(errStr, "timeout") ||
 		strings.Contains(errStr, "timed out") ||
-		strings.Contains(errStr, "deadline exceeded")
+		strings.Contains(errStr, "deadline exceeded") {
+		return true
+	}
+
+	// Connection-related errors that should be retried
+	// These are typically transient network issues
+	if strings.Contains(errStr, "EOF") ||
+		strings.Contains(errStr, "connection reset") ||
+		strings.Contains(errStr, "broken pipe") {
+		return true
+	}
+
+	return false
 }
 
 // InitVaultMod helps to easily initialize a vault and a modifier all at once.
@@ -53,7 +67,7 @@ func InitVaultMod(driverConfig *config.DriverConfig) (*config.DriverConfig, *hel
 	maxRetries := 3
 	retryDelay := time.Second
 
-	for attempt := 0; attempt < maxRetries; attempt++ {
+	for attempt := range maxRetries {
 		vault, err = sys.NewVault(driverConfig.CoreConfig.Insecure, driverConfig.CoreConfig.TokenCache.VaultAddressPtr,
 			driverConfig.CoreConfig.Env, false, false, false, driverConfig.CoreConfig.Log)
 
@@ -61,9 +75,9 @@ func InitVaultMod(driverConfig *config.DriverConfig) (*config.DriverConfig, *hel
 			break
 		}
 
-		if isTimeout(err) {
-			LogInfo(driverConfig.CoreConfig, fmt.Sprintf("Timeout connecting to vault (attempt %d/%d), retrying in %v...",
-				attempt+1, maxRetries, retryDelay))
+		if isRetryable(err) {
+			LogInfo(driverConfig.CoreConfig, fmt.Sprintf("Retryable error connecting to vault (attempt %d/%d): %v, retrying in %v...",
+				attempt+1, maxRetries, err, retryDelay))
 
 			if attempt < maxRetries-1 {
 				time.Sleep(retryDelay)
@@ -85,7 +99,10 @@ func InitVaultMod(driverConfig *config.DriverConfig) (*config.DriverConfig, *hel
 	if RefLength(tokenPtr) == 0 {
 		return driverConfig, nil, nil, fmt.Errorf("token found nothing in token cache: %s", tokenName)
 	}
-	vault.SetToken(tokenPtr)
+	if err := vault.SetToken(tokenPtr); err != nil {
+		vault.Close()
+		return driverConfig, nil, nil, err
+	}
 	LogInfo(driverConfig.CoreConfig, "InitVaultMod - Initializing Modifier")
 	mod, err := helperkv.NewModifierFromCoreConfig(driverConfig.CoreConfig, tokenName, driverConfig.CoreConfig.Env, false)
 	if err != nil {
@@ -249,7 +266,9 @@ func InitVaultModForPlugin(pluginConfig map[string]any, tokenCache *cache.TokenC
 		trcdbEnvLogger.Println("Missing required env")
 		return nil, nil, nil, errors.New("missing required env")
 	}
-	tokenCache.SetVaultAddress(RefMap(pluginConfig, "vaddress"))
+	if err := tokenCache.SetVaultAddress(RefMap(pluginConfig, "vaddress")); err != nil {
+		return nil, nil, nil, err
+	}
 
 	driverConfig := config.DriverConfig{
 		CoreConfig: &coreconfig.CoreConfig{
@@ -303,7 +322,9 @@ func InitDriverConfigForPlugin(pluginConfig map[string]any, tokenCache *cache.To
 		trcdbEnvLogger.Println("Missing required env")
 		return nil, errors.New("missing required env")
 	}
-	tokenCache.SetVaultAddress(RefMap(pluginConfig, "vaddress"))
+	if err := tokenCache.SetVaultAddress(RefMap(pluginConfig, "vaddress")); err != nil {
+		return nil, err
+	}
 
 	return &config.DriverConfig{
 		CoreConfig: &coreconfig.CoreConfig{
@@ -353,7 +374,9 @@ func InitVaultModForTool(pluginConfig map[string]any, driverConfig *config.Drive
 
 		driverConfig.CoreConfig.WantCerts = false
 		driverConfig.CoreConfig.Insecure = !exitOnFailure // Plugin has exitOnFailure=false ...  always local, so this is ok...
-		driverConfig.CoreConfig.TokenCache.SetVaultAddress(RefMap(pluginConfig, "vaddress"))
+		if err := driverConfig.CoreConfig.TokenCache.SetVaultAddress(RefMap(pluginConfig, "vaddress")); err != nil {
+			return nil, nil, nil, err
+		}
 		driverConfig.CoreConfig.Env = pluginConfig["env"].(string)
 		driverConfig.CoreConfig.EnvBasis = GetEnvBasis(pluginConfig["env"].(string))
 		driverConfig.CoreConfig.Regions = regions
