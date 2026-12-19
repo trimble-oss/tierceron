@@ -740,6 +740,12 @@ func (pluginHandler *PluginHandler) PluginserviceStart(driverConfig *config.Driv
 			driverConfig.CoreConfig.Log.Printf("Missing flow machine context %s\n", service)
 			return
 		}
+		if fmCtx.ConfigureKernel != nil {
+			if err := fmCtx.ConfigureKernel(pluginHandler.KernelId); err != nil {
+				driverConfig.CoreConfig.Log.Printf("Failed to configure kernel identity for %s: %v\n", service, err)
+				return
+			}
+		}
 		if fmCtx.GetFlowMachineTemplates == nil {
 			driverConfig.CoreConfig.Log.Printf("Missing flow machine templates for %s\n", service)
 			return
