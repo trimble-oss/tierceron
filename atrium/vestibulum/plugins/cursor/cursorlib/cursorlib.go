@@ -7,17 +7,20 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"strings"
 
 	"github.com/hashicorp/go-hclog"
 	kv "github.com/hashicorp/vault-plugin-secrets-kv"
+	"github.com/hashicorp/vault/api"
 	"github.com/hashicorp/vault/sdk/framework"
 	"github.com/hashicorp/vault/sdk/logical"
 	"github.com/hashicorp/vault/sdk/plugin"
 	"github.com/trimble-oss/tierceron-core/v2/buildopts/memonly"
 	"github.com/trimble-oss/tierceron-core/v2/buildopts/memprotectopts"
 	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig"
+	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig/cache"
 	prod "github.com/trimble-oss/tierceron-core/v2/prod"
 	"github.com/trimble-oss/tierceron/atrium/vestibulum/pluginutil"
 	"github.com/trimble-oss/tierceron/atrium/vestibulum/trcshbase"
@@ -216,22 +219,66 @@ func refreshWickerRole(config map[string]any, query func() (*string, error)) err
 	return nil
 }
 
-func refreshCuratorTokens(config map[string]any, query func(string) (*string, error)) error {
+func fetchCuratorTokens(query func(string) (*string, error)) (map[string]*string, error) {
 	refreshed := make(map[string]*string, 2)
 	for _, field := range []string{"token", "ctoken"} {
 		value, err := query(field)
 		if err != nil {
-			return fmt.Errorf("retrieve %s from curator: %w", field, err)
+			return nil, fmt.Errorf("retrieve %s from curator: %w", field, err)
 		}
 		if value == nil || *value == "" || *value == "Pense undefined" || *value == "...." {
-			return fmt.Errorf("curator returned an invalid %s", field)
+			return nil, fmt.Errorf("curator returned an invalid %s", field)
 		}
 		refreshed[field] = value
+	}
+	return refreshed, nil
+}
+
+func refreshCuratorTokens(config map[string]any, query func(string) (*string, error)) error {
+	refreshed, err := fetchCuratorTokens(query)
+	if err != nil {
+		return err
 	}
 	for field, value := range refreshed {
 		config[field+"ptr"] = value
 	}
 	return nil
+}
+
+func newCursorTokenCache(config map[string]any) (*cache.TokenCache, error) {
+	token, tokenOK := config["tokenptr"].(*string)
+	ctoken, certOK := config["ctokenptr"].(*string)
+	if !tokenOK || !certOK {
+		return nil, errors.New("missing cursor token pair")
+	}
+	tokens := cache.NewTokenCacheEmpty()
+	if err := tokens.AddTokens(map[string]cache.TokenInfo{
+		"token": {Token: token}, "ctoken": {Token: ctoken},
+	}); err != nil {
+		return nil, err
+	}
+	return tokens, nil
+}
+
+func refreshCursorTokensOnForbidden(vaultErr error, tokens *cache.TokenCache, query func(string) (*string, error)) (bool, error) {
+	var responseErr *api.ResponseError
+	if !errors.As(vaultErr, &responseErr) || responseErr.StatusCode != http.StatusForbidden {
+		return false, nil
+	}
+	if tokens == nil {
+		return true, errors.New("missing cursor token cache")
+	}
+	refreshed, err := fetchCuratorTokens(query)
+	if err != nil {
+		return true, err
+	}
+	if err := tokens.AddTokens(map[string]cache.TokenInfo{
+		"token":  {Token: refreshed["token"]},
+		"ctoken": {Token: refreshed["ctoken"]},
+	}); err != nil {
+		return true, err
+	}
+	return true, nil
 }
 
 func GetCursorPluginOpts(pluginName string, tlsProviderFunc func() (*tls.Config, error)) *plugin.ServeOpts {

@@ -1,13 +1,16 @@
 package servercapauth
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
 	"os"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig/cache"
 	"github.com/trimble-oss/tierceron-hat/cap"
 	"github.com/trimble-oss/tierceron-hat/cap/tap"
 	"github.com/trimble-oss/tierceron/buildopts/cursoropts"
@@ -16,7 +19,9 @@ import (
 	"github.com/trimble-oss/tierceron/pkg/utils/config"
 	"github.com/trimble-oss/tierceron/pkg/vaulthelper/kv"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/status"
 )
 
 var onceMemo sync.Once
@@ -29,6 +34,8 @@ type FeatherAuth struct {
 	HandshakeCode string
 	TLSConfig     *cap.FeatherTLSConfig
 	TapCreds      credentials.TransportCredentials
+	RoleTokens    *cache.TokenCache
+	TokenReloader *cache.TokenReloader
 }
 
 // ValidateTrcshPathSha - if at least one plugin is properly certified, return true.
@@ -223,6 +230,62 @@ func Memorize(driverConfig *config.DriverConfig, memorizeFields map[string]any, 
 	}
 }
 
+func roleTokenInterceptor(tokens *cache.TokenCache, reloader *cache.TokenReloader) grpc.UnaryServerInterceptor {
+	return roleTokenInterceptorWithMemorize(tokens, reloader, func(token, certToken *string) {
+		cap.TapFeather("token", token)
+		cap.TapMemorize("ctoken", certToken)
+	})
+}
+
+func roleTokenInterceptorWithMemorize(tokens *cache.TokenCache, reloader *cache.TokenReloader, memorize func(*string, *string)) grpc.UnaryServerInterceptor {
+	var mu sync.Mutex
+	var memorizedToken, memorizedCertToken *string
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		var snapshot map[string]cache.TokenInfo
+		now := time.Now()
+		if tokens != nil {
+			snapshot = tokens.GetTokens("token", "ctoken")
+			token, cert := snapshot["token"], snapshot["ctoken"]
+			valid := func(value cache.TokenInfo) bool {
+				return value.Token != nil && *value.Token != "" &&
+					(!value.ExpirationKnown || value.ExpiresAt.IsZero() || now.Before(value.ExpiresAt))
+			}
+			if valid(token) && valid(cert) &&
+				(token.Token != memorizedToken || cert.Token != memorizedCertToken) {
+				memorize(token.Token, cert.Token)
+				memorizedToken, memorizedCertToken = token.Token, cert.Token
+			}
+		}
+		response, err := handler(ctx, req)
+		if err != nil || tokens == nil || reloader == nil || info.FullMethod != "/cap.Cap/Pense" {
+			return response, err
+		}
+		request, requestOK := req.(*cap.PenseRequest)
+		reply, responseOK := response.(*cap.PenseReply)
+		if !requestOK || !responseOK || reply == nil || reply.Pense == "" ||
+			reply.Pense == "...." || reply.Pense == "Pense undefined" {
+			return response, err
+		}
+		if request.PenseIndex != "token" && request.PenseIndex != "ctoken" {
+			return response, err
+		}
+		token, ok := snapshot[request.PenseIndex]
+		if !ok || token.Token == nil || *token.Token == "" || !token.ExpirationKnown {
+			return nil, status.Error(codes.Unavailable, "managed token expiration is unavailable")
+		}
+		if !token.ExpiresAt.IsZero() && !now.Before(token.ExpiresAt) {
+			reloader.NotifyExpired(request.PenseIndex, token.Token, now)
+			return nil, status.Error(codes.Unavailable, "managed token refresh is pending")
+		}
+		if reply.Pense != *token.Token {
+			return nil, status.Error(codes.Unavailable, "managed token refresh is pending")
+		}
+		return response, nil
+	}
+}
+
 // Things to make available to trusted agent.
 func Start(driverConfig *config.DriverConfig, featherAuth *FeatherAuth, env string, logger *log.Logger, readyWg ...*sync.WaitGroup) error {
 	logger.Println("Cap server.")
@@ -265,7 +328,11 @@ func Start(driverConfig *config.DriverConfig, featherAuth *FeatherAuth, env stri
 
 	if featherAuth != nil && len(featherAuth.SecretsPort) > 0 {
 		logger.Println("Tapping server.")
-		go cap.TapServer(fmt.Sprintf("%s:%s", netIpAddr, featherAuth.SecretsPort), grpc.Creds(creds))
+		if featherAuth.TokenReloader != nil {
+			go featherAuth.TokenReloader.Run(context.Background())
+		}
+		go cap.TapServer(fmt.Sprintf("%s:%s", netIpAddr, featherAuth.SecretsPort), grpc.Creds(creds),
+			grpc.UnaryInterceptor(roleTokenInterceptor(featherAuth.RoleTokens, featherAuth.TokenReloader)))
 		logger.Println("Server tapped.")
 		if len(readyWg) > 0 && readyWg[0] != nil {
 			readyWg[0].Done()

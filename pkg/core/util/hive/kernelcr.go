@@ -182,6 +182,7 @@ func (pluginHandler *PluginHandler) DynamicReloader(driverConfig *config.DriverC
 		pHID = pluginHandler.Id
 	}
 	for {
+		notifyDynamicWickerTokens()
 		if mod == nil {
 			var err error
 			driverConfig.CoreConfig.Log.Println("")

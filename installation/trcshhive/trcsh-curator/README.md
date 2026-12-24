@@ -87,9 +87,26 @@ loads `config_token_<environment>_unrestricted` from moso and
 `config_token_pluginany` from sasa; cursors fetch the resulting tokens from
 curator.
 
+Curator tracks the expiry of role-managed tokens. When an expired token is
+requested, it retries acquiring both tokens and retains its existing cache
+until both replacements are available. On a subsequent request, curator
+re-memorizes the replacement pair through the existing tap/feather methods,
+serialized with token delivery. The cursor stats certificate reloader
+re-requests both tokens after a Vault 403 and uses the replacement
+certification token on its next check.
+
+For Trcdb, trcshk checks the cached wicker token during dynamic reload and
+retries acquiring an expired token on later checks if acquisition fails.
+Modifiers created from core configuration check their token cache every 30
+seconds and use a different cached token on subsequent requests. This does
+not update other Vault clients or retry a failed request automatically.
+
 After changing roles or replacing these stored tokens, restart curator, the
-cursors, and their agents in that order. Running consumers do not yet refresh
-their cached tokens automatically.
+cursors, and their agents in that order. Cursor publication and other running
+consumers do not yet refresh their cached tokens automatically. The inspected
+Vault source returns a generic
+permission denial for expired tokens, which cannot by itself distinguish token
+expiration from an authorization failure.
 
 # Docker registry setup (local development only)
 Trcsh works based on a registry to perform deployments.  For personal use, you can easily install a local docker registry.  For organizations, a cloud implementation will give you stability, redundancy, and easier accessiblity.  But for development, a local registry is perfect!  Start by installing docker.

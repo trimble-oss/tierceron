@@ -2,12 +2,53 @@ package utils
 
 import (
 	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig"
+	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig/cache"
 	"github.com/trimble-oss/tierceron/pkg/utils/config"
+	helperkv "github.com/trimble-oss/tierceron/pkg/vaulthelper/kv"
 )
+
+func TestDataStoreReadFailurePreservesTrackedTokens(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, `{"errors":["permission denied"]}`)
+	}))
+	defer server.Close()
+	for _, tracked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tracked=%t", tracked), func(t *testing.T) {
+			token := "test-token"
+			tokens := cache.NewTokenCacheEmpty()
+			if err := tokens.AddTokens(map[string]cache.TokenInfo{
+				"token": {Token: &token, ExpiresAt: time.Now().Add(-time.Minute), ExpirationKnown: tracked},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			logger := log.New(io.Discard, "", 0)
+			mod, err := helperkv.NewModifier(true, &token, &server.URL, "dev", nil, false, logger)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer mod.Release()
+			config := &coreconfig.CoreConfig{TokenCache: tokens, Log: logger}
+			err = (&ConfigDataStore{}).Init(config, mod, false, false, "Common", false, []string{"super-secrets/Service"}, "Service")
+			if err == nil {
+				t.Fatal("expected Vault read failure")
+			}
+			if got := tokens.GetToken("token"); (got != nil) != tracked {
+				t.Fatalf("cached token present=%t, want %t", got != nil, tracked)
+			}
+		})
+	}
+}
 
 func TestGeneratePaths_nil(t *testing.T) {
 	_, _, err := generatePaths(nil)

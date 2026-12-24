@@ -186,6 +186,16 @@ func TapFeatherInit(driverConfig *config.DriverConfig, mod *helperkv.Modifier, p
 						pluginConfig["trcHatWantsFeathering"] = "true"
 					}
 				}
+				tokens, hasTokens := pluginConfig["roleTokens"].(*cache.TokenCache)
+				reloader, hasReloader := pluginConfig["roleTokenReloader"].(*cache.TokenReloader)
+				if hasTokens != hasReloader || (hasTokens && (tokens == nil || reloader == nil || featherAuth == nil)) {
+					err = errors.New("incomplete managed token configuration")
+					return
+				}
+				if hasTokens {
+					featherAuth.RoleTokens = tokens
+					featherAuth.TokenReloader = reloader
+				}
 				servercapauth.Memorize(driverConfig, pluginConfig, logger)
 
 				// Not really clear how cap auth would do this...

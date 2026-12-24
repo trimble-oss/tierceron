@@ -351,7 +351,7 @@ func parseCarrierEnvRecord(e *logical.StorageEntry, reqData *framework.FieldData
 			}
 		}
 		logger.Println("parseCarrierEnvRecord token field retrieval complete")
-		if err := resolveRoleTokens(tokenMap, fetchRoleToken); err != nil {
+		if err := resolveManagedRoleTokens(tokenMap); err != nil {
 			return nil, err
 		}
 		vaddrCheck := ""
@@ -454,7 +454,7 @@ func parseCarrierEnvRecord(e *logical.StorageEntry, reqData *framework.FieldData
 		}
 	}
 	if reqData == nil {
-		if err := resolveRoleTokens(tokenMap, fetchRoleToken); err != nil {
+		if err := resolveManagedRoleTokens(tokenMap); err != nil {
 			return nil, err
 		}
 	}
