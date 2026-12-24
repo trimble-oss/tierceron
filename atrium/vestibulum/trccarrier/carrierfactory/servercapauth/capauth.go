@@ -209,7 +209,7 @@ func Memorize(driverConfig *config.DriverConfig, memorizeFields map[string]any, 
 			cap.TapFeather(key, &valuestring)
 			logger.Println("Memorizing: " + key)
 			cap.TapMemorize(key, &valuestring)
-		case "tokenptr", "configroleptr":
+		case "tokenptr", "configroleptr", "wickerroleptr":
 			key, _ = strings.CutSuffix(key, "ptr")
 			cap.TapFeather(key, value.(*string))
 			fallthrough

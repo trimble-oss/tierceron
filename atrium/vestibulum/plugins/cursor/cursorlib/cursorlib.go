@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 
 	"github.com/hashicorp/go-hclog"
 	kv "github.com/hashicorp/vault-plugin-secrets-kv"
@@ -199,6 +200,22 @@ func GenerateSchema(fields map[string]cursoropts.CursorFieldAttributes) map[stri
 	return schema
 }
 
+func refreshWickerRole(config map[string]any, query func() (*string, error)) error {
+	role, err := query()
+	if err != nil {
+		return fmt.Errorf("retrieve wicker role from curator: %w", err)
+	}
+	if role == nil || *role == "" {
+		return errors.New("curator returned an empty wicker role")
+	}
+	roleID, secretID, ok := strings.Cut(*role, ":")
+	if !ok || roleID == "" || secretID == "" || strings.Contains(secretID, ":") {
+		return errors.New("curator returned an invalid wicker role")
+	}
+	config["wickerroleptr"] = role
+	return nil
+}
+
 func GetCursorPluginOpts(pluginName string, tlsProviderFunc func() (*tls.Config, error)) *plugin.ServeOpts {
 	return &plugin.ServeOpts{
 		BackendFactoryFunc: func(ctx context.Context, config *logical.BackendConfig) (logical.Backend, error) {
@@ -206,7 +223,11 @@ func GetCursorPluginOpts(pluginName string, tlsProviderFunc func() (*tls.Config,
 			fmt.Fprintln(os.Stderr, "Backend configuration:", config)
 
 			bkv, err := kv.Factory(ctx, config)
+			if err != nil {
+				return nil, err
+			}
 			KvInitialize = bkv.(*kv.PassthroughBackend).InitializeFunc
+			cursorFields = cursoropts.BuildOptions.GetCursorFields()
 
 			kvRead = bkv.(*kv.PassthroughBackend).Paths[0].Callbacks[logical.ReadOperation]
 			bkv.(*kv.PassthroughBackend).Paths[0].Callbacks[logical.ReadOperation] = readFunc
@@ -222,8 +243,6 @@ func GetCursorPluginOpts(pluginName string, tlsProviderFunc func() (*tls.Config,
 					ExitOnFailure: true,
 					Log:           logger,
 				}, err, true)
-
-				cursorFields = cursoropts.BuildOptions.GetCursorFields()
 
 				// Get common configs for deployer class of plugin.
 				curatorPluginConfig = coreopts.BuildOptions.InitPluginConfig(curatorPluginConfig)
@@ -246,6 +265,14 @@ func GetCursorPluginOpts(pluginName string, tlsProviderFunc func() (*tls.Config,
 						// Get secrets from curator.
 						logger.Printf("Field loading begun.\n")
 						for cursorField := range cursorFields {
+							if cursorField == "wickerrole" {
+								if err := refreshWickerRole(curatorPluginConfig, func() (*string, error) {
+									return capauth.PenseQuery(trcshDriverConfig, cursoropts.BuildOptions.GetCapCuratorPath(), "wickerrole")
+								}); err != nil {
+									return err
+								}
+								continue
+							}
 							secretFieldValue, err := capauth.PenseQuery(trcshDriverConfig, cursoropts.BuildOptions.GetCapCuratorPath(), cursorField)
 							if err != nil {
 								logger.Printf("Failed to retrieve wanted key: %s error: %s\n", cursorField, err.Error())
@@ -269,6 +296,16 @@ func GetCursorPluginOpts(pluginName string, tlsProviderFunc func() (*tls.Config,
 							logger.Println("Bad configuration data for env: " + env + " error: " + ptError.Error())
 							forceReload = true
 							goto recover_bad_configs
+						}
+						if _, needsWicker := cursorFields["wickerrole"]; needsWicker {
+							if err := refreshWickerRole(curatorPluginConfig, func() (*string, error) {
+								return capauth.PenseQuery(trcshDriverConfig, cursoropts.BuildOptions.GetCapCuratorPath(), "wickerrole")
+							}); err != nil {
+								return err
+							}
+							if _, err := PersistCursorFieldsToVault(ctx, env, &req.Storage, logger); err != nil {
+								return fmt.Errorf("persist refreshed wicker role: %w", err)
+							}
 						}
 					}
 				}
@@ -315,7 +352,6 @@ func GetCursorPluginOpts(pluginName string, tlsProviderFunc func() (*tls.Config,
 					},
 				},
 			}
-
 			if err != nil {
 				logger.Printf("%s had an error: %v", pluginName, err.Error())
 			}

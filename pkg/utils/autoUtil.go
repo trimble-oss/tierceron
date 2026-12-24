@@ -738,6 +738,9 @@ func AutoAuth(driverConfig *config.DriverConfig,
 		case "rattan":
 			mod.EnvBasis = "rattan"
 			mod.Env = "rattan"
+		case "wicker":
+			mod.EnvBasis = "wicker"
+			mod.Env = "wicker"
 		}
 		LogInfo(driverConfig.CoreConfig, "AutoAuth: obtaining access\n")
 		token, err := mod.ReadAutoAuthToken(*wantedTokenNamePtr)

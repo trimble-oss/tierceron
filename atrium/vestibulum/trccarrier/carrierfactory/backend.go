@@ -295,6 +295,7 @@ func parseCarrierEnvRecord(e *logical.StorageEntry, reqData *framework.FieldData
 			CToken     string `json:"ctoken,omitempty"`
 			Pubrole    string `json:"pubrole,omitempty"`
 			Configrole string `json:"configrole,omitempty"`
+			Wickerrole string `json:"wickerrole,omitempty"`
 			Kubeconfig string `json:"kubeconfig,omitempty"`
 			Plugin     string `json:"plugin,omitempty"`
 		}
@@ -306,7 +307,7 @@ func parseCarrierEnvRecord(e *logical.StorageEntry, reqData *framework.FieldData
 		if memonly.IsMemonly() {
 			for _, sensitive := range []*string{
 				&tokenConfig.VAddress, &tokenConfig.CAddress, &tokenConfig.CToken,
-				&tokenConfig.Token, &tokenConfig.Pubrole, &tokenConfig.Configrole, &tokenConfig.Kubeconfig,
+				&tokenConfig.Token, &tokenConfig.Pubrole, &tokenConfig.Configrole, &tokenConfig.Wickerrole, &tokenConfig.Kubeconfig,
 			} {
 				if err := memprotectopts.MemProtect(nil, sensitive); err != nil {
 					return nil, err
@@ -319,6 +320,7 @@ func parseCarrierEnvRecord(e *logical.StorageEntry, reqData *framework.FieldData
 		tokenMap["tokenptr"] = &tokenConfig.Token
 		tokenMap["pubroleptr"] = &tokenConfig.Pubrole
 		tokenMap["configroleptr"] = &tokenConfig.Configrole
+		tokenMap["wickerroleptr"] = &tokenConfig.Wickerrole
 		tokenMap["kubeconfigptr"] = &tokenConfig.Kubeconfig
 		tokenMap["plugin"] = tokenConfig.Plugin
 	}
@@ -326,7 +328,7 @@ func parseCarrierEnvRecord(e *logical.StorageEntry, reqData *framework.FieldData
 
 	// Update and lock each field that is provided...
 	if reqData != nil {
-		tokenNameSlice := []string{"vaddress", "caddress", "ctoken", "token", "pubrole", "configrole", "kubeconfig"}
+		tokenNameSlice := []string{"vaddress", "caddress", "ctoken", "token", "pubrole", "configrole", "wickerrole", "kubeconfig"}
 		for _, tokenName := range tokenNameSlice {
 			if token, tokenOk := reqData.GetOk(tokenName); tokenOk && token.(string) != "" {
 				tokenStr := token.(string)
@@ -336,7 +338,7 @@ func parseCarrierEnvRecord(e *logical.StorageEntry, reqData *framework.FieldData
 					}
 				}
 				switch tokenName {
-				case "ctoken", "token", "pubrole", "configrole", "kubeconfig":
+				case "ctoken", "token", "pubrole", "configrole", "wickerrole", "kubeconfig":
 					// Map to ctokenptr, tokenptr, configroleptr, etc...
 					tokenMap[fmt.Sprintf("%sptr", tokenName)] = &tokenStr
 				default:
@@ -368,7 +370,7 @@ func parseCarrierEnvRecord(e *logical.StorageEntry, reqData *framework.FieldData
 					var roleCheckPtr *string
 					tokenKey := ""
 					switch tokenName {
-					case "ctoken", "token", "pubrole", "configrole", "kubeconfig":
+					case "ctoken", "token", "pubrole", "configrole", "wickerrole", "kubeconfig":
 						// Map to ctokenptr, tokenptr, configroleptr, etc...
 						tokenKey = fmt.Sprintf("%sptr", tokenName)
 					default:
@@ -768,6 +770,11 @@ func TrcCreate(ctx context.Context, req *logical.Request, data *framework.FieldD
 		return nil, fmt.Errorf("failed to write: %v", err)
 	}
 
+	tokenEnvMap, err = parseCarrierEnvRecord(entry, nil, map[string]any{"env": req.Path})
+	if err != nil {
+		return nil, fmt.Errorf("parse stored curator configuration: %w", err)
+	}
+
 	logger.Println("Create Pushing env: " + tokenEnvMap["env"].(string))
 	PushEnv(tokenEnvMap)
 	logger.Println("TrcCarrierCreateUpdate complete.")
@@ -1012,6 +1019,10 @@ func TrcFactory(ctx context.Context, conf *logical.BackendConfig) (logical.Backe
 				"configrole": {
 					Type:        framework.TypeString,
 					Description: "Read only role for specified environment.",
+				},
+				"wickerrole": {
+					Type:        framework.TypeString,
+					Description: "Wicker role for cursor-k.",
 				},
 				"kubeconfig": {
 					Type:        framework.TypeString,
