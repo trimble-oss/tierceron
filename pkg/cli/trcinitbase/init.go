@@ -69,6 +69,7 @@ func CommonMain(envPtr *string,
 	var servicePtr *string = defaultEmpty()
 	var prodPtr *bool = defaultFalse()
 	var rotateTokens *bool = defaultFalse()
+	var createAppRoleTokens *bool = defaultFalse()
 	var tokenExpiration *bool = defaultFalse()
 	var pingPtr *bool = defaultFalse()
 	var updateRole *bool = defaultFalse()
@@ -118,6 +119,7 @@ func CommonMain(envPtr *string,
 		servicePtr = flagset.String("service", "", "Seeding vault with a single service")
 		prodPtr = flagset.Bool("prod", false, "Prod only seeds vault with staging environment")
 		rotateTokens = flagset.Bool("rotateTokens", false, "rotate tokens")
+		createAppRoleTokens = flagset.Bool("createAppRoleTokens", false, "Create a new AppRole and its configured tokens without rotation")
 		tokenExpiration = flagset.Bool("tokenExpiration", false, "Look up Token expiration dates")
 		pingPtr = flagset.Bool("ping", false, "Ping vault.")
 		updateRole = flagset.Bool("updateRole", false, "Update security role")
@@ -129,7 +131,7 @@ func CommonMain(envPtr *string,
 		keyShardPtr = flagset.String("totalKeys", "5", "Total number of key shards to make")
 		unsealShardPtr = flagset.String("unsealKeys", "3", "Number of key shards needed to unseal")
 		tokenFileFilterSlicePtr = flagset.String("filter", "", "Filter files for token rotation.  Comma delimited.")
-		roleFileFilterPtr = flagset.String("approle", "", "Filter files for approle rotation.")
+		roleFileFilterPtr = flagset.String("approle", "", "AppRole name or filter for administrative operations")
 		dynamicPathPtr = flagset.String("dynamicPath", "", "Seed a specific directory in vault.")
 		nestPtr = flagset.Bool("nest", false, "Seed a specific directory in vault.")
 		devPtr = flagset.Bool("dev", false, "Vault server running in dev mode (does not need to be unsealed)")
@@ -189,9 +191,33 @@ func CommonMain(envPtr *string,
 
 	// Security check: Block dangerous operations in shell mode (IsKernelZ)
 	if kernelopts.BuildOptions.IsKernelZ() {
-		if *newPtr || *initNamespace || *rotateTokens || *tokenExpiration || *updateRole || *updatePolicy || *updateAppRole {
-			fmt.Fprintln(os.Stderr, "Error: -new, -initns, -rotateTokens, -tokenExpiration, -updateRole, -updatePolicy, and -updateAppRole are not available in shell mode for security reasons.")
+		if *newPtr || *initNamespace || *rotateTokens || *createAppRoleTokens || *tokenExpiration || *updateRole || *updatePolicy || *updateAppRole {
+			fmt.Fprintln(os.Stderr, "Error: administrative Vault operations are not available in shell mode.")
 			return
+		}
+	}
+
+	if *createAppRoleTokens {
+		if driverConfig.CoreConfig.IsShell {
+			err := fmt.Errorf("-createAppRoleTokens is not available in shell mode")
+			fmt.Fprintln(os.Stderr, "Error:", err)
+			eUtils.LogErrorAndSafeExit(driverConfig.CoreConfig, err, 1)
+			return
+		}
+		if *newPtr || *initNamespace || *rotateTokens || *tokenExpiration || *updateRole || *updatePolicy || *updateAppRole || *pingPtr || *doTidyPtr || *tokenFileFilterSlicePtr != "" {
+			err := fmt.Errorf("-createAppRoleTokens cannot be combined with other administrative operations or -filter")
+			fmt.Fprintln(os.Stderr, "Error:", err)
+			eUtils.LogErrorAndSafeExit(driverConfig.CoreConfig, err, 1)
+			return
+		}
+		if *namespaceVariable != "vault" || *roleFileFilterPtr == "" {
+			err := fmt.Errorf("-createAppRoleTokens requires -namespace=vault and one -approle")
+			fmt.Fprintln(os.Stderr, "Error:", err)
+			eUtils.LogErrorAndSafeExit(driverConfig.CoreConfig, err, 1)
+			return
+		}
+		if eUtils.RefLength(tokenPtr) == 0 {
+			*tokenPtr = os.Getenv("VAULT_TOKEN")
 		}
 	}
 
@@ -202,6 +228,9 @@ func CommonMain(envPtr *string,
 	} else {
 		if !kernelopts.BuildOptions.IsKernelZ() && eUtils.RefLength(tokenPtr) < 5 {
 			fmt.Fprintf(os.Stderr, "-token is a required parameter for trcinit\n")
+			if *createAppRoleTokens {
+				eUtils.LogErrorAndSafeExit(driverConfig.CoreConfig, fmt.Errorf("a Vault token is required via VAULT_TOKEN or -token"), 1)
+			}
 			flagset.Usage()
 			return
 		}
@@ -366,7 +395,7 @@ func CommonMain(envPtr *string,
 		namespaceAppRolePolicies = "vault_namespaces" + string(os.PathSeparator) + *namespaceVariable + string(os.PathSeparator) + "approle_files"
 	}
 
-	if *namespaceVariable == "" && !*rotateTokens && !*tokenExpiration && !*updatePolicy && !*updateRole && !*updateAppRole && !*pingPtr {
+	if *namespaceVariable == "" && !*rotateTokens && !*createAppRoleTokens && !*tokenExpiration && !*updatePolicy && !*updateRole && !*updateAppRole && !*pingPtr {
 		if !driverConfigBase.CoreConfig.IsEditor {
 			// Check seed folder exists - use memfs in shell mode, otherwise use os
 			var err error
@@ -478,6 +507,16 @@ func CommonMain(envPtr *string,
 		eUtils.LogErrorObject(driverConfigBase.CoreConfig, err, true)
 	}
 	driverConfigBase.CoreConfig.Log.Printf("Successfully connected to vault at %s\n", *driverConfigBase.CoreConfig.TokenCache.VaultAddressPtr)
+
+	if *createAppRoleTokens {
+		if err := il.CreateAppRoleTokenSet(v, *namespaceVariable, *roleFileFilterPtr, os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "AppRole token creation failed: %v\n", err)
+			eUtils.LogErrorAndSafeExit(driverConfigBase.CoreConfig, err, 1)
+			return
+		}
+		fmt.Fprintf(os.Stderr, "Created AppRole %s and its configured tokens.\n", *roleFileFilterPtr)
+		return
+	}
 
 	if !*newPtr && *namespaceVariable != "" && *namespaceVariable != "vault" && !(*rotateTokens || *updatePolicy || *updateRole || *updateAppRole || *tokenExpiration) {
 		if *initNamespace {
@@ -1110,7 +1149,7 @@ func CommonMain(envPtr *string,
 				appRoleSecretID, err := v.GetSecretID(appRolePolicy)
 				eUtils.CheckError(driverConfigBase.CoreConfig, err, true)
 
-				fmt.Fprintf(os.Stderr, "Created new role id and secret id for "+appRolePolicy+".\n")
+				fmt.Fprintf(os.Stderr, "Created new role id and secret id for %s.\n", appRolePolicy)
 				fmt.Fprintf(os.Stderr, "Role ID: %s\n", appRoleID)
 				fmt.Fprintf(os.Stderr, "Secret ID: %s\n", appRoleSecretID)
 			}
