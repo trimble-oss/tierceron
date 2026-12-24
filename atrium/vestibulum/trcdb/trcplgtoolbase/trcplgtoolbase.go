@@ -1125,7 +1125,7 @@ func CommonMain(envPtr *string,
 				if readErr != nil {
 					if trcshDriverConfig.DriverConfig.CoreConfig.TokenCache != nil {
 						mod.EmptyCache()
-						trcshDriverConfig.DriverConfig.CoreConfig.TokenCache.Clear()
+						trcshDriverConfig.DriverConfig.CoreConfig.TokenCache.ClearIfUntracked()
 					}
 					fmt.Fprintln(os.Stderr, readErr)
 					return err

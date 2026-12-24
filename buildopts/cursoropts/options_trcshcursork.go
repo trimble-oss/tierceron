@@ -48,7 +48,7 @@ func GetLogPath() string {
 }
 
 func GetCursorConfigPath() string {
-	return "super-secrets/Restricted/TrcshCursorK/config"
+	return CursorKConfigPath
 }
 
 func GetTrusts() map[string][]string {
@@ -69,6 +69,10 @@ func GetCursorFields() map[string]CursorFieldAttributes {
 		},
 		"configrole": {
 			Description: "Read only role for specified environment.",
+			KeepSecret:  true,
+		},
+		"wickerrole": {
+			Description: "Wicker role for trcshk.",
 			KeepSecret:  true,
 		},
 		"vaddress": {

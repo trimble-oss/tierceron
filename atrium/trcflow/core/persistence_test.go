@@ -50,11 +50,17 @@ func TestFlowPersistenceRejectsUnauthorizedWrites(t *testing.T) {
 		if err := context.WriteRecord("example/record", map[string]any{}); err == nil {
 			t.Fatal("remote write accepted without permission")
 		}
+		if err := context.DeleteRecord("example/record"); err == nil {
+			t.Fatal("remote delete accepted without permission")
+		}
 	}
 
 	context := &flowPersistenceContext{flow: &TrcFlowContext{ReadOnly: true}, writeRemote: true}
 	if err := context.WriteRecord("example/record", map[string]any{}); err == nil {
 		t.Fatal("remote write accepted for read-only flow")
+	}
+	if err := context.DeleteRecord("example/record"); err == nil {
+		t.Fatal("remote delete accepted for read-only flow")
 	}
 }
 
@@ -75,6 +81,9 @@ func TestDisablingOneFlowDoesNotMakeOtherFlowsReadOnly(t *testing.T) {
 	context := &flowPersistenceContext{flow: enterprise, writeRemote: true}
 	if err := context.WriteRecord("example/record", map[string]any{}); err == nil {
 		t.Fatal("explicit write bypassed the flow's Vault policy")
+	}
+	if err := context.DeleteRecord("example/record"); err == nil {
+		t.Fatal("explicit delete bypassed the flow's Vault policy")
 	}
 }
 

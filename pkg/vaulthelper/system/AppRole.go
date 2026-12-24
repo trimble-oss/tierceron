@@ -75,6 +75,42 @@ func (v *Vault) CreateNewRole(roleName string, options *NewRoleOptions) error {
 	return err
 }
 
+// AppRoleExists checks whether an AppRole is already configured.
+func (v *Vault) AppRoleExists(roleName string) (bool, error) {
+	secret, err := v.client.Logical().Read("auth/approle/role/" + roleName)
+	if err != nil {
+		return false, err
+	}
+	return secret != nil, nil
+}
+
+// PolicyExists checks whether an ACL policy is present.
+func (v *Vault) PolicyExists(policyName string) (bool, error) {
+	policy, err := v.client.Sys().GetPolicy(policyName)
+	if err != nil {
+		return false, err
+	}
+	return policy != "", nil
+}
+
+// AppRoleTokenRecordExists checks KV-v2 metadata, including deleted versions.
+func (v *Vault) AppRoleTokenRecordExists(roleName string) (bool, error) {
+	secret, err := v.client.Logical().Read("super-secrets/metadata/" + roleName + "/tokens")
+	if err != nil {
+		return false, err
+	}
+	return secret != nil, nil
+}
+
+// CreateAppRoleTokenRecord writes only if the KV-v2 record has never existed.
+func (v *Vault) CreateAppRoleTokenRecord(roleName string, tokens map[string]any) error {
+	_, err := v.client.Logical().Write("super-secrets/data/"+roleName+"/tokens", map[string]any{
+		"data":    tokens,
+		"options": map[string]any{"cas": 0},
+	})
+	return err
+}
+
 // DeleteRole deletes role with given role name
 func (v *Vault) DeleteRole(roleName string) (*api.Response, error) {
 	r := v.client.NewRequest("DELETE", fmt.Sprintf("/v1/auth/approle/role/%s", roleName))

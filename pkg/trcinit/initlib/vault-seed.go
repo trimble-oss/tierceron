@@ -540,7 +540,7 @@ func seedVaultWithCertsFromEntry(driverConfig *config.DriverConfig, mod *helperk
 		return
 	}
 	certPath = coreopts.BuildOptions.GetFolderPrefix(nil) + "_seeds/" + certPath
-	eUtils.LogInfo(driverConfig.CoreConfig, fmt.Sprintf("Inspecting certificate: "+certPath+"."))
+	eUtils.LogInfo(driverConfig.CoreConfig, fmt.Sprintf("Inspecting certificate: %s.", certPath))
 	cert, err := os.ReadFile(certPath)
 	if err != nil {
 		eUtils.LogInfo(driverConfig.CoreConfig, "Missing expected cert at: "+certPath+".  Cert will not be loaded.")
@@ -897,7 +897,7 @@ func SeedVaultFromData(driverConfig *config.DriverConfig, filepath string, fData
 				}
 			}
 		} else {
-			driverConfig.CoreConfig.Log.Printf("\nSkipping non-matching seed data: " + entry.path)
+			driverConfig.CoreConfig.Log.Printf("\nSkipping non-matching seed data: %s", entry.path)
 		}
 	}
 

@@ -182,6 +182,7 @@ func (pluginHandler *PluginHandler) DynamicReloader(driverConfig *config.DriverC
 		pHID = pluginHandler.Id
 	}
 	for {
+		notifyDynamicWickerTokens()
 		if mod == nil {
 			var err error
 			driverConfig.CoreConfig.Log.Println("")
@@ -740,6 +741,12 @@ func (pluginHandler *PluginHandler) PluginserviceStart(driverConfig *config.Driv
 			driverConfig.CoreConfig.Log.Printf("Missing flow machine context %s\n", service)
 			return
 		}
+		if fmCtx.ConfigureKernel != nil {
+			if err := fmCtx.ConfigureKernel(pluginHandler.KernelId); err != nil {
+				driverConfig.CoreConfig.Log.Printf("Failed to configure kernel identity for %s: %v\n", service, err)
+				return
+			}
+		}
 		if fmCtx.GetFlowMachineTemplates == nil {
 			driverConfig.CoreConfig.Log.Printf("Missing flow machine templates for %s\n", service)
 			return
@@ -1122,7 +1129,14 @@ func (pluginHandler *PluginHandler) PluginserviceStart(driverConfig *config.Driv
 				// Grab app role and secret and addr and env from service config and call auto auth
 				// auto auth will return token
 				// Create own driver config
-				if flowConfigs, ok := serviceConfig[flow.HARBINGER_INTERFACE_CONFIG]; ok {
+				wickerConfig, usesWicker, wickerErr := trcdbWickerBootstrap(service, driverConfig)
+				if wickerErr != nil {
+					driverConfig.CoreConfig.Log.Printf("Trcdb wicker bootstrap failed: %v", wickerErr)
+					return
+				}
+				if usesWicker {
+					bootDriverConfig = wickerConfig
+				} else if flowConfigs, ok := serviceConfig[flow.HARBINGER_INTERFACE_CONFIG]; ok {
 					driverConfig.CoreConfig.Log.Printf("Found flow bootstrap configuration for plugin %s\n", pluginHandler.Name)
 
 					configMask := 0

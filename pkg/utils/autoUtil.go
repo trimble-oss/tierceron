@@ -14,6 +14,7 @@ import (
 
 	"github.com/trimble-oss/tierceron-core/v2/buildopts/kernelopts"
 	"github.com/trimble-oss/tierceron-core/v2/buildopts/plugincoreopts"
+	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig/cache"
 	"github.com/trimble-oss/tierceron-core/v2/identity"
 	"github.com/trimble-oss/tierceron-core/v2/prod"
 	"github.com/trimble-oss/tierceron/buildopts/coreopts"
@@ -738,6 +739,12 @@ func AutoAuth(driverConfig *config.DriverConfig,
 		case "rattan":
 			mod.EnvBasis = "rattan"
 			mod.Env = "rattan"
+		case "wicker":
+			mod.EnvBasis = "wicker"
+			mod.Env = "wicker"
+		case "moso", "sasa":
+			mod.EnvBasis = *roleEntityPtr
+			mod.Env = *roleEntityPtr
 		}
 		LogInfo(driverConfig.CoreConfig, "AutoAuth: obtaining access\n")
 		token, err := mod.ReadAutoAuthToken(*wantedTokenNamePtr)
@@ -754,10 +761,24 @@ func AutoAuth(driverConfig *config.DriverConfig,
 			}
 		}
 		tokenPtr = &token
-		driverConfig.CoreConfig.CurrentTokenNamePtr = wantedTokenNamePtr
-		if err := driverConfig.CoreConfig.TokenCache.AddToken(*wantedTokenNamePtr, tokenPtr); err != nil {
+		info := cache.TokenInfo{Token: tokenPtr}
+		if *roleEntityPtr == "moso" || *roleEntityPtr == "sasa" || *roleEntityPtr == "wicker" {
+			tokenMod, err := helperkv.NewModifier(driverConfig.CoreConfig.Insecure, tokenPtr, addrPtr, *envPtr, nil, false, driverConfig.CoreConfig.Log)
+			if err != nil {
+				return fmt.Errorf("connect for token expiration lookup: %w", err)
+			}
+			expiresAt, err := tokenMod.TokenExpiration()
+			tokenMod.Release()
+			if err != nil {
+				return err
+			}
+			info.ExpiresAt = expiresAt
+			info.ExpirationKnown = true
+		}
+		if err := driverConfig.CoreConfig.TokenCache.AddTokens(map[string]cache.TokenInfo{*wantedTokenNamePtr: info}); err != nil {
 			return err
 		}
+		driverConfig.CoreConfig.CurrentTokenNamePtr = wantedTokenNamePtr
 		if tokenProvidedPtr != nil {
 			*tokenProvidedPtr = tokenPtr
 		}

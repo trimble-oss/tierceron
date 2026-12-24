@@ -427,6 +427,15 @@ func EnableDeployer(driverConfigPtr *config.DriverConfig,
 	go ProcessDeploy(trcshDriverConfig.FeatherCtx, trcshDriverConfig, trcPath, projServ, dronePtr)
 }
 
+func initKernelForPod(podID, kernelName string, flowID int) *hive.PluginHandler {
+	if podID == "" {
+		podID = fmt.Sprintf("%s-%d", kernelName, flowID)
+	}
+	handler := hive.InitKernel(podID)
+	handler.Id = flowID
+	return handler
+}
+
 // This is a controller program that can act as any command line utility.
 // The Tierceron Shell runs tierceron and kubectl commands in a secure shell.
 
@@ -785,6 +794,7 @@ func CommonMain(envPtr *string, envCtxPtr *string,
 		}
 		var kernelID int
 		var kernelName string = "trcshk"
+		var kernelPodID string
 		if kernelopts.BuildOptions.IsKernel() && !driverConfigPtr.CoreConfig.IsEditor {
 			hostname := os.Getenv("HOSTNAME")
 			id := 0
@@ -809,6 +819,7 @@ func CommonMain(envPtr *string, envCtxPtr *string,
 					hostname = string(hostOutput)
 				}
 			}
+			kernelPodID = strings.TrimSpace(hostname)
 			if matches, _ := regexp.MatchString("\\-\\d+$", hostname); matches {
 				driverConfigPtr.CoreConfig.Log.Println("Stateful set enabled")
 
@@ -1021,7 +1032,7 @@ func CommonMain(envPtr *string, envCtxPtr *string,
 		}
 
 		if kernelPluginHandler == nil && !isShellRunner {
-			kernelPluginHandler = hive.InitKernel(fmt.Sprintf("%s-%d", kernelName, kernelID))
+			kernelPluginHandler = initKernelForPod(kernelPodID, kernelName, kernelID)
 			kernelPluginHandler.ConfigContext.Log = driverConfigPtr.CoreConfig.Log
 			go kernelPluginHandler.DynamicReloader(trcshDriverConfig.DriverConfig)
 		}

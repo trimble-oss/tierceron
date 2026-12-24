@@ -21,7 +21,6 @@ import (
 	"github.com/trimble-oss/tierceron-hat/cap/tap"
 	captiplib "github.com/trimble-oss/tierceron-hat/captip/captiplib"
 	"github.com/trimble-oss/tierceron/buildopts/coreopts"
-	"github.com/trimble-oss/tierceron/buildopts/cursoropts"
 	"github.com/trimble-oss/tierceron/buildopts/saltyopts"
 	certutil "github.com/trimble-oss/tierceron/pkg/core/util/cert"
 	"github.com/trimble-oss/tierceron/pkg/tls"
@@ -444,7 +443,7 @@ func NewAgentConfig(driverConfig *config.DriverConfig,
 		fmt.Fprintf(os.Stderr, ".")
 	}
 
-	data, readErr := mod.ReadData(cursoropts.BuildOptions.GetCursorConfigPath())
+	data, readErr := mod.ReadData(agentCursorConfigPath())
 	defer func(m *helperkv.Modifier, e string) {
 		m.Env = e
 	}(mod, env)
@@ -571,6 +570,10 @@ func NewAgentConfig(driverConfig *config.DriverConfig,
 			}
 		}
 		if err := driverConfig.CoreConfig.TokenCache.AddRoleStr("bamboo", bambooRolePtr); err != nil {
+			return nil, nil, err
+		}
+
+		if err := loadKernelWickerRole(agentconfig, driverConfig.CoreConfig.TokenCache); err != nil {
 			return nil, nil, err
 		}
 

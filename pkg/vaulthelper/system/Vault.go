@@ -24,7 +24,7 @@ var protectMemory = memprotectopts.MemProtect
 type Vault struct {
 	httpClient *http.Client // Handle to http client.
 	client     *api.Client  // Client connected to vault
-	shards     []string     // Master key shards used to unseal vault
+	shards     []string // Master key shards used to unseal vault
 }
 
 // KeyTokenWrapper Contains the unseal keys and root token
