@@ -216,6 +216,24 @@ func refreshWickerRole(config map[string]any, query func() (*string, error)) err
 	return nil
 }
 
+func refreshCuratorTokens(config map[string]any, query func(string) (*string, error)) error {
+	refreshed := make(map[string]*string, 2)
+	for _, field := range []string{"token", "ctoken"} {
+		value, err := query(field)
+		if err != nil {
+			return fmt.Errorf("retrieve %s from curator: %w", field, err)
+		}
+		if value == nil || *value == "" || *value == "Pense undefined" || *value == "...." {
+			return fmt.Errorf("curator returned an invalid %s", field)
+		}
+		refreshed[field] = value
+	}
+	for field, value := range refreshed {
+		config[field+"ptr"] = value
+	}
+	return nil
+}
+
 func GetCursorPluginOpts(pluginName string, tlsProviderFunc func() (*tls.Config, error)) *plugin.ServeOpts {
 	return &plugin.ServeOpts{
 		BackendFactoryFunc: func(ctx context.Context, config *logical.BackendConfig) (logical.Backend, error) {
@@ -264,7 +282,15 @@ func GetCursorPluginOpts(pluginName string, tlsProviderFunc func() (*tls.Config,
 						}
 						// Get secrets from curator.
 						logger.Printf("Field loading begun.\n")
+						if err := refreshCuratorTokens(curatorPluginConfig, func(field string) (*string, error) {
+							return capauth.PenseQuery(trcshDriverConfig, cursoropts.BuildOptions.GetCapCuratorPath(), field)
+						}); err != nil {
+							return err
+						}
 						for cursorField := range cursorFields {
+							if cursorField == "token" || cursorField == "ctoken" {
+								continue
+							}
 							if cursorField == "wickerrole" {
 								if err := refreshWickerRole(curatorPluginConfig, func() (*string, error) {
 									return capauth.PenseQuery(trcshDriverConfig, cursoropts.BuildOptions.GetCapCuratorPath(), "wickerrole")
@@ -287,7 +313,9 @@ func GetCursorPluginOpts(pluginName string, tlsProviderFunc func() (*tls.Config,
 							}
 						}
 						logger.Printf("Field loading complete.\n")
-						PersistCursorFieldsToVault(ctx, env, &req.Storage, logger)
+						if _, err := PersistCursorFieldsToVault(ctx, env, &req.Storage, logger); err != nil {
+							return fmt.Errorf("persist curator credentials: %w", err)
+						}
 						forceReload = false
 					} else {
 						ptError := ParseCursorFields(tokenData, &curatorPluginConfig, logger)
@@ -297,15 +325,20 @@ func GetCursorPluginOpts(pluginName string, tlsProviderFunc func() (*tls.Config,
 							forceReload = true
 							goto recover_bad_configs
 						}
+						if err := refreshCuratorTokens(curatorPluginConfig, func(field string) (*string, error) {
+							return capauth.PenseQuery(trcshDriverConfig, cursoropts.BuildOptions.GetCapCuratorPath(), field)
+						}); err != nil {
+							return err
+						}
 						if _, needsWicker := cursorFields["wickerrole"]; needsWicker {
 							if err := refreshWickerRole(curatorPluginConfig, func() (*string, error) {
 								return capauth.PenseQuery(trcshDriverConfig, cursoropts.BuildOptions.GetCapCuratorPath(), "wickerrole")
 							}); err != nil {
 								return err
 							}
-							if _, err := PersistCursorFieldsToVault(ctx, env, &req.Storage, logger); err != nil {
-								return fmt.Errorf("persist refreshed wicker role: %w", err)
-							}
+						}
+						if _, err := PersistCursorFieldsToVault(ctx, env, &req.Storage, logger); err != nil {
+							return fmt.Errorf("persist refreshed curator credentials: %w", err)
 						}
 					}
 				}

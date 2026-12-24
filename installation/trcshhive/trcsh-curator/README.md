@@ -80,6 +80,17 @@ sudo chown root:azuredeploy /home/azuredeploy/bin
 ./refreshcuratortoken.sh
 ```
 
+The refresh script accepts the organization Vault `moso`
+role and agent Vault `sasa` role, in addition to the existing roles. Their
+token records must already be provisioned in the respective Vaults. Curator
+loads `config_token_<environment>_unrestricted` from moso and
+`config_token_pluginany` from sasa; cursors fetch the resulting tokens from
+curator.
+
+After changing roles or replacing these stored tokens, restart curator, the
+cursors, and their agents in that order. Running consumers do not yet refresh
+their cached tokens automatically.
+
 # Docker registry setup (local development only)
 Trcsh works based on a registry to perform deployments.  For personal use, you can easily install a local docker registry.  For organizations, a cloud implementation will give you stability, redundancy, and easier accessiblity.  But for development, a local registry is perfect!  Start by installing docker.
 
