@@ -5,7 +5,7 @@ go 1.27.5
 require (
 	github.com/g3n/engine v0.2.0
 	github.com/trimble-oss/tierceron v1.52.1
-	github.com/trimble-oss/tierceron-core/v2 v2.13.1
+	github.com/trimble-oss/tierceron-core/v2 v2.13.2
 	github.com/trimble-oss/tierceron-nute-core v1.0.11
 	github.com/trimble-oss/tierceron/atrium v0.0.0-20260306235512-e1c4c3df93c7
 	gopkg.in/yaml.v2 v2.4.0
