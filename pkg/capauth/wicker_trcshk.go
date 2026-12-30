@@ -15,7 +15,10 @@ func agentCursorConfigPath() string {
 	return cursoropts.CursorKConfigPath
 }
 
-func loadKernelWickerRole(agent *AgentConfigs, tokens *cache.TokenCache) error {
+func loadKernelWickerRole(agent *AgentConfigs, tokens *cache.TokenCache, role string) error {
+	if role != "" {
+		return storeKernelWickerRole(tokens, &role)
+	}
 	return cacheKernelWickerRole(tokens, agent.RetryingPenseFeatherQuery)
 }
 
@@ -24,6 +27,10 @@ func cacheKernelWickerRole(tokens *cache.TokenCache, query func(string) (*string
 	if err != nil {
 		return fmt.Errorf("retrieve wicker role: %w", err)
 	}
+	return storeKernelWickerRole(tokens, role)
+}
+
+func storeKernelWickerRole(tokens *cache.TokenCache, role *string) error {
 	if role == nil {
 		return errors.New("missing wicker role")
 	}

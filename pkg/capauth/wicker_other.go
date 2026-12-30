@@ -11,6 +11,6 @@ func agentCursorConfigPath() string {
 	return cursoropts.BuildOptions.GetCursorConfigPath()
 }
 
-func loadKernelWickerRole(_ *AgentConfigs, _ *cache.TokenCache) error {
+func loadKernelWickerRole(_ *AgentConfigs, _ *cache.TokenCache, _ string) error {
 	return nil
 }

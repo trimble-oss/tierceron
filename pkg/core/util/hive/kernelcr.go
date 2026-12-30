@@ -1221,7 +1221,8 @@ func (pluginHandler *PluginHandler) PluginserviceStart(driverConfig *config.Driv
 					}
 
 				} else {
-					// We think it went here...
+					// Only non-Wicker flows reach this fallback. trcshk's trcdb keeps
+					// its Wicker driver even when Harbinger configuration is absent.
 					driverConfig.CoreConfig.Log.Printf("WARNING: Missing HARBINGER_INTERFACE_CONFIG, using default driver config")
 					bootDriverConfig = driverConfig
 				}

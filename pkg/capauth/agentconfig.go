@@ -545,6 +545,7 @@ func NewAgentConfig(driverConfig *config.DriverConfig,
 		}
 
 		var bambooRolePtr *string
+		var wickerRole string
 		var pluginAnyPtr *string
 		var vaultAddressPtr *string
 		var penseError error
@@ -552,10 +553,32 @@ func NewAgentConfig(driverConfig *config.DriverConfig,
 		// if true {
 		// 	configRole := os.Getenv("CONFIG_ROLE")
 		// 	bambooRolePtr = &configRole
+		// 	wickerRole = os.Getenv("WICKER_ROLE")
 		// 	vaddress := os.Getenv("VAULT_ADDR")
 		// 	vaultAddressPtr = &vaddress
-		// 	pluginAny := os.Getenv("PLUGIN_ANY")
-		// 	pluginAnyPtr = &pluginAny
+		// 	sasaRole := os.Getenv("SASA_ROLE")
+		// 	roleID, secretID, ok := strings.Cut(sasaRole, ":")
+		// 	if !ok || roleID == "" || secretID == "" || strings.Contains(secretID, ":") {
+		// 		return nil, nil, errors.New("invalid SASA_ROLE: expected role-id:secret-id")
+		// 	}
+		// 	if err := trcshConfig.TokenCache.SetVaultAddress(vaultAddressPtr); err != nil {
+		// 		return nil, nil, err
+		// 	}
+		// 	roleName, tokenName := "sasa", "config_token_pluginany"
+		// 	if err := trcshConfig.TokenCache.AddRoleStr(roleName, &sasaRole); err != nil {
+		// 		return nil, nil, err
+		// 	}
+		// 	// AutoAuth caches the plugin token and expiration; don't re-add it via pluginAnyPtr.
+		// 	current := driverConfig.CoreConfig.CurrentTokenNamePtr
+		// 	debugDriver := &config.DriverConfig{CoreConfig: driverConfig.CoreConfig, IsShellCommand: true}
+		// 	err := eUtils.AutoAuth(debugDriver, &tokenName, nil, &trcHatEnv, nil, &roleName, false)
+		// 	driverConfig.CoreConfig.CurrentTokenNamePtr = current
+		// 	if err != nil {
+		// 		return nil, nil, fmt.Errorf("authenticate sasa: %w", err)
+		// 	}
+		// 	if eUtils.RefLength(trcshConfig.TokenCache.GetToken(tokenName)) == 0 {
+		// 		return nil, nil, errors.New("sasa returned an empty plugin token")
+		// 	}
 		// }
 		// End Chewbacca
 		if eUtils.RefLength(bambooRolePtr) == 0 {
@@ -573,7 +596,7 @@ func NewAgentConfig(driverConfig *config.DriverConfig,
 			return nil, nil, err
 		}
 
-		if err := loadKernelWickerRole(agentconfig, driverConfig.CoreConfig.TokenCache); err != nil {
+		if err := loadKernelWickerRole(agentconfig, driverConfig.CoreConfig.TokenCache, wickerRole); err != nil {
 			return nil, nil, err
 		}
 

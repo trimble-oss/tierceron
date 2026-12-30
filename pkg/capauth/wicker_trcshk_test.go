@@ -9,6 +9,20 @@ import (
 	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig/cache"
 )
 
+func TestLocalWickerRole(t *testing.T) {
+	tokens, err := cache.NewTokenCache("", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := loadKernelWickerRole(&AgentConfigs{}, tokens, "local-role:local-secret"); err != nil {
+		t.Fatal(err)
+	}
+	role := tokens.GetRole("wicker")
+	if role == nil || len(*role) != 2 || (*role)[0] != "local-role" || (*role)[1] != "local-secret" {
+		t.Fatal("local wicker role was not cached")
+	}
+}
+
 func TestCacheKernelWickerRole(t *testing.T) {
 	if path := agentCursorConfigPath(); path != "super-secrets/Restricted/TrcshCursorK/config" {
 		t.Fatalf("unexpected cursor config path: %q", path)
