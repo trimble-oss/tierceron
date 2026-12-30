@@ -54,6 +54,16 @@ func isRetryable(err error) bool {
 	return false
 }
 
+const WickerTokenName = "config_token_wickerany"
+
+func TrcdbTokenName(core *coreconfig.CoreConfig) *string {
+	// Wicker is not prefixed by the flow's environment.
+	if RefEquals(core.CurrentTokenNamePtr, WickerTokenName) {
+		return core.CurrentTokenNamePtr
+	}
+	return core.GetCurrentToken("config_token_%s")
+}
+
 // InitVaultMod helps to easily initialize a vault and a modifier all at once.
 func InitVaultMod(driverConfig *config.DriverConfig) (*config.DriverConfig, *helperkv.Modifier, *sys.Vault, error) {
 	if driverConfig == nil {

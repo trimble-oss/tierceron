@@ -67,7 +67,7 @@ func acquireTrcdbWickerBootstrap(service string, driver *config.DriverConfig) (*
 		},
 		IsShellCommand: true,
 	}
-	tokenName, roleName, env := "config_token_wickerany", "wicker", core.EnvBasis
+	tokenName, roleName, env := eUtils.WickerTokenName, "wicker", core.EnvBasis
 	var token *string
 	if err := eUtils.AutoAuth(boot, &tokenName, &token, &env, nil, &roleName, false); err != nil {
 		return nil, true, fmt.Errorf("authenticate wicker: %w", err)
@@ -75,15 +75,10 @@ func acquireTrcdbWickerBootstrap(service string, driver *config.DriverConfig) (*
 	if token == nil || *token == "" {
 		return nil, true, errors.New("wicker returned an empty token")
 	}
-	alias := fmt.Sprintf("config_token_%s_unrestricted", env)
 	info, ok := tokens.GetTokenInfo(tokenName)
 	if !ok || !info.ExpirationKnown {
 		return nil, true, errors.New("missing wicker token expiration")
 	}
-	if err := tokens.AddTokens(map[string]cache.TokenInfo{alias: info}); err != nil {
-		return nil, true, err
-	}
-	boot.CoreConfig.CurrentTokenNamePtr = &alias
 	return boot, true, nil
 }
 
@@ -125,7 +120,7 @@ func refreshExpiredWickerTokens(driver *config.DriverConfig, now time.Time) (boo
 	if driver == nil || driver.CoreConfig == nil || driver.CoreConfig.TokenCache == nil {
 		return false, errors.New("missing Trcdb wicker token cache")
 	}
-	const tokenName = "config_token_wickerany"
+	const tokenName = eUtils.WickerTokenName
 	tokens := driver.CoreConfig.TokenCache
 	old, ok := tokens.GetTokenInfo(tokenName)
 	if !ok || old.Token == nil || !old.ExpirationKnown {
@@ -148,8 +143,7 @@ func refreshExpiredWickerTokens(driver *config.DriverConfig, now time.Time) (boo
 	if !ok || current.Token != old.Token || !current.ExpirationKnown || !current.ExpiresAt.Equal(old.ExpiresAt) {
 		return false, nil
 	}
-	alias := fmt.Sprintf("config_token_%s_unrestricted", driver.CoreConfig.EnvBasis)
-	if err := tokens.AddTokens(map[string]cache.TokenInfo{tokenName: info, alias: info}); err != nil {
+	if err := tokens.AddTokens(map[string]cache.TokenInfo{tokenName: info}); err != nil {
 		return false, err
 	}
 	return true, nil

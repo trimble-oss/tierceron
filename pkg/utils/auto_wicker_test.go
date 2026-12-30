@@ -14,6 +14,19 @@ import (
 	"github.com/trimble-oss/tierceron/pkg/utils/config"
 )
 
+func TestTrcdbTokenName(t *testing.T) {
+	for current, want := range map[string]string{
+		"config_token_wickerany":        "config_token_wickerany",
+		"config_token_dev_unrestricted": "config_token_dev_unrestricted",
+		"config_token_QA_unrestricted":  "config_token_dev",
+	} {
+		core := &coreconfig.CoreConfig{EnvBasis: "dev", CurrentTokenNamePtr: &current}
+		if got := *TrcdbTokenName(core); got != want {
+			t.Errorf("current %q: got %q, want %q", current, got, want)
+		}
+	}
+}
+
 func TestAutoAuthWickerReadsWickerTokenRecord(t *testing.T) {
 	t.Setenv("VAULT_TOKEN", "")
 	role := strings.Repeat("a", 36) + ":" + strings.Repeat("b", 36)

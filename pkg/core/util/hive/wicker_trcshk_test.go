@@ -63,14 +63,17 @@ func TestTrcdbWickerBootstrap(t *testing.T) {
 	if err != nil || !used {
 		t.Fatalf("wicker bootstrap failed: %v", err)
 	}
-	token := boot.CoreConfig.TokenCache.GetToken("config_token_dev_unrestricted")
+	token := boot.CoreConfig.TokenCache.GetToken("config_token_wickerany")
 	if token == nil || *token != "fake-wicker-token" {
 		t.Fatal("flow bootstrap did not receive the wicker token")
 	}
-	if boot.CoreConfig.CurrentTokenNamePtr == nil || *boot.CoreConfig.CurrentTokenNamePtr != "config_token_dev_unrestricted" {
+	if boot.CoreConfig.CurrentTokenNamePtr == nil || *boot.CoreConfig.CurrentTokenNamePtr != "config_token_wickerany" {
 		t.Fatal("flow bootstrap selected the wrong token")
 	}
-	if tokens.GetToken("config_token_dev_unrestricted") != nil {
+	if boot.CoreConfig.TokenCache.GetToken("config_token_dev_unrestricted") != nil {
+		t.Fatal("wicker bootstrap created an unrestricted alias")
+	}
+	if tokens.GetToken("config_token_wickerany") != nil {
 		t.Fatal("flow token leaked into the kernel token cache")
 	}
 	cachedRole := tokens.GetRole("wicker")
@@ -134,29 +137,25 @@ func TestRefreshExpiredWickerTokens(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const key, alias = "config_token_wickerany", "config_token_dev_unrestricted"
+	const key = "config_token_wickerany"
 	cached := boot.CoreConfig.TokenCache
 	old, ok := cached.GetTokenInfo(key)
 	if !ok || !old.ExpirationKnown {
 		t.Fatal("wicker expiration was not cached")
-	}
-	aliasInfo, ok := cached.GetTokenInfo(alias)
-	if !ok || !aliasInfo.ExpirationKnown || !aliasInfo.ExpiresAt.Equal(old.ExpiresAt) {
-		t.Fatal("wicker alias expiration was not cached")
 	}
 	if refreshed, err := refreshExpiredWickerTokens(boot, time.Now()); err != nil || refreshed || logins.Load() != 1 {
 		t.Fatalf("valid token unexpectedly refreshed: refreshed=%t err=%v logins=%d", refreshed, err, logins.Load())
 	}
 	nonExpiring := old
 	nonExpiring.ExpiresAt = time.Time{}
-	if err := cached.AddTokens(map[string]cache.TokenInfo{key: nonExpiring, alias: nonExpiring}); err != nil {
+	if err := cached.AddTokens(map[string]cache.TokenInfo{key: nonExpiring}); err != nil {
 		t.Fatal(err)
 	}
 	if refreshed, err := refreshExpiredWickerTokens(boot, time.Now()); err != nil || refreshed || logins.Load() != 1 {
 		t.Fatal("non-expiring token was refreshed")
 	}
 	old.ExpiresAt = time.Now().Add(-time.Minute)
-	if err := cached.AddTokens(map[string]cache.TokenInfo{key: old, alias: old}); err != nil {
+	if err := cached.AddTokens(map[string]cache.TokenInfo{key: old}); err != nil {
 		t.Fatal(err)
 	}
 	expiredReplacement.Store(true)
@@ -168,22 +167,21 @@ func TestRefreshExpiredWickerTokens(t *testing.T) {
 	if refreshed, err := refreshExpiredWickerTokens(boot, time.Now()); err == nil || refreshed {
 		t.Fatal("failed role authentication was accepted")
 	}
-	for _, name := range []string{key, alias} {
-		info, ok := cached.GetTokenInfo(name)
-		if !ok || info.Token != old.Token || !info.ExpiresAt.Equal(old.ExpiresAt) {
-			t.Fatalf("failed refresh changed %s", name)
-		}
+	info, ok := cached.GetTokenInfo(key)
+	if !ok || info.Token != old.Token || !info.ExpiresAt.Equal(old.ExpiresAt) {
+		t.Fatal("failed refresh changed the wicker token")
 	}
 	deny.Store(false)
 	rotated.Store(true)
 	if refreshed, err := refreshExpiredWickerTokens(boot, time.Now()); err != nil || !refreshed {
 		t.Fatalf("rotated token was not refreshed: %v", err)
 	}
-	for _, name := range []string{key, alias} {
-		info, ok := cached.GetTokenInfo(name)
-		if !ok || info.Token == nil || *info.Token != "new-token" || !info.ExpirationKnown {
-			t.Fatalf("replacement missing from %s", name)
-		}
+	info, ok = cached.GetTokenInfo(key)
+	if !ok || info.Token == nil || *info.Token != "new-token" || !info.ExpirationKnown {
+		t.Fatal("replacement wicker token missing")
+	}
+	if cached.GetToken("config_token_dev_unrestricted") != nil {
+		t.Fatal("wicker refresh created an unrestricted alias")
 	}
 	before := logins.Load()
 	if refreshed, err := refreshExpiredWickerTokens(boot, time.Now()); err != nil || refreshed || logins.Load() != before {
@@ -195,7 +193,7 @@ func TestRefreshExpiredWickerTokens(t *testing.T) {
 		t.Fatal("missing replacement token")
 	}
 	expired.ExpiresAt = time.Now().Add(-time.Minute)
-	if err := cached.AddTokens(map[string]cache.TokenInfo{key: expired, alias: expired}); err != nil {
+	if err := cached.AddTokens(map[string]cache.TokenInfo{key: expired}); err != nil {
 		t.Fatal(err)
 	}
 	notifyDynamicWickerTokens()
