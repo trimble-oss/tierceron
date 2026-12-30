@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dolthub/go-mysql-server/sql"
@@ -63,6 +64,7 @@ type TrcFlowContext struct {
 	pullOnceMu              sync.Mutex            // Mutual exclusion between sync and async pull paths
 	persistenceMu           sync.Mutex            // Serializes background and explicit persistence
 	skipVaultWrites         bool
+	skipTemplateWrites      atomic.Bool
 	Logger                  *log.Logger
 }
 
@@ -76,6 +78,14 @@ func (tfContext *TrcFlowContext) DisableBackingStoreWrites() {
 	tfContext.persistenceMu.Lock()
 	defer tfContext.persistenceMu.Unlock()
 	tfContext.skipVaultWrites = true
+}
+
+func (tfContext *TrcFlowContext) DisableTemplateWrites() {
+	tfContext.skipTemplateWrites.Store(true)
+}
+
+func (tfContext *TrcFlowContext) TemplateWritesDisabled() bool {
+	return tfContext.skipTemplateWrites.Load()
 }
 
 func (tfContext *TrcFlowContext) IsInit() bool {

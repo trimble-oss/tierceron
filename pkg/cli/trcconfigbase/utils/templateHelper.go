@@ -68,7 +68,7 @@ func GetTemplate(driverConfig *config.DriverConfig, mod *helperkv.Modifier, temp
 	if err != nil {
 		if driverConfig.CoreConfig.TokenCache != nil {
 			mod.EmptyCache()
-			driverConfig.CoreConfig.TokenCache.Clear()
+			driverConfig.CoreConfig.TokenCache.ClearIfUntracked()
 		}
 		return "", err
 	}

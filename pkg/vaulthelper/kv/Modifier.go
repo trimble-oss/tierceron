@@ -17,10 +17,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/trimble-oss/tierceron-core/v2/buildopts/memonly"
 	"github.com/trimble-oss/tierceron-core/v2/buildopts/memprotectopts"
 	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig"
+	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig/cache"
 	"github.com/trimble-oss/tierceron/buildopts"
 
 	"github.com/hashicorp/vault/api"
@@ -47,6 +49,8 @@ type Modifier struct {
 	client           *api.Client  // Client connected to vault
 	logical          *api.Logical // Logical used for read/write options
 	logger           *log.Logger
+	tokenRefreshMu   sync.Mutex
+	tokenRefresh     *modifierTokenRefresh
 	SecretDictionary *api.Secret // Current Secret Dictionary Cache -- populated by mod.List("templates"
 
 	Env             string // Environment (local/dev/QA; Initialized to secrets)
@@ -102,13 +106,69 @@ func PreCheckEnvironment(environment string) (string, string, bool, error) {
 //
 //	Any errors generated in creating the client
 func NewModifierFromCoreConfig(coreConfig *coreconfig.CoreConfig, tokenName string, env string, useCache bool) (*Modifier, error) {
-	return NewModifier(coreConfig.Insecure,
+	mod, err := NewModifier(coreConfig.Insecure,
 		coreConfig.TokenCache.GetToken(tokenName),
 		coreConfig.TokenCache.VaultAddressPtr,
 		env,
 		coreConfig.Regions,
 		useCache,
 		coreConfig.Log)
+	if err != nil {
+		return nil, err
+	}
+	mod.startTokenRefresh(coreConfig.TokenCache, tokenName, 30*time.Second)
+	return mod, nil
+}
+
+type modifierTokenRefresh struct {
+	stop chan struct{}
+	done chan struct{}
+}
+
+func (m *Modifier) startTokenRefresh(tokens *cache.TokenCache, name string, interval time.Duration) {
+	m.stopTokenRefresh()
+	refresh := &modifierTokenRefresh{stop: make(chan struct{}), done: make(chan struct{})}
+	m.tokenRefreshMu.Lock()
+	m.tokenRefresh = refresh
+	m.tokenRefreshMu.Unlock()
+	// Some callers abandon modifiers without closing them.
+	modifier := weak.Make(m)
+	go func() {
+		defer close(refresh.done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-refresh.stop:
+				return
+			case <-ticker.C:
+				if !refreshCachedToken(modifier.Value(), tokens, name) {
+					return
+				}
+			}
+		}
+	}()
+}
+
+func refreshCachedToken(mod *Modifier, tokens *cache.TokenCache, name string) bool {
+	if mod == nil {
+		return false
+	}
+	token := tokens.GetToken(name)
+	if token != nil && *token != "" && mod.client.Token() != *token {
+		mod.client.SetToken(*token)
+	}
+	return true
+}
+
+func (m *Modifier) stopTokenRefresh() {
+	m.tokenRefreshMu.Lock()
+	defer m.tokenRefreshMu.Unlock()
+	if m.tokenRefresh != nil {
+		close(m.tokenRefresh.stop)
+		<-m.tokenRefresh.done
+		m.tokenRefresh = nil
+	}
 }
 
 // NewModifier Constructs a new modifier struct and connects to the vault
@@ -217,6 +277,7 @@ func cachedModifierHelper(env string, addr string) (*Modifier, error) {
 
 // Release - releases the modifier back to the cache.
 func (m *Modifier) Release() {
+	m.stopTokenRefresh()
 	if m.Stale {
 		m.httpClient.CloseIdleConnections()
 		return
@@ -402,6 +463,33 @@ retryLookupSelf:
 func (m *Modifier) ValidateToken() error {
 	_, err := m.client.Auth().Token().LookupSelf()
 	return err
+}
+
+// TokenExpiration returns a zero time for a non-expiring token.
+func (m *Modifier) TokenExpiration() (time.Time, error) {
+	secret, err := m.client.Auth().Token().LookupSelf()
+	if err != nil {
+		return time.Time{}, fmt.Errorf("lookup token expiration: %w", err)
+	}
+	if secret == nil || secret.Data == nil {
+		return time.Time{}, errors.New("lookup token expiration: missing token data")
+	}
+	value, ok := secret.Data["expire_time"]
+	if !ok {
+		return time.Time{}, errors.New("lookup token expiration: missing expire_time")
+	}
+	if value == nil {
+		return time.Time{}, nil
+	}
+	expiration, ok := value.(string)
+	if !ok || expiration == "" {
+		return time.Time{}, errors.New("lookup token expiration: invalid expire_time")
+	}
+	expiresAt, err := time.Parse(time.RFC3339Nano, expiration)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("lookup token expiration: invalid expire_time: %w", err)
+	}
+	return expiresAt, nil
 }
 
 // Write - writes the key,value pairs in data to the vault
@@ -967,6 +1055,7 @@ func (m *Modifier) AdjustValue(path string, data map[string]any, n int, logger *
 
 // Close - proper shutdown of modifier.
 func (m *Modifier) Close() {
+	m.stopTokenRefresh()
 	m.httpClient.CloseIdleConnections()
 }
 

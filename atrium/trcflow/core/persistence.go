@@ -85,3 +85,14 @@ func (context *flowPersistenceContext) WriteRecord(path string, data map[string]
 	_, err := context.modifier.Write(path, data, context.flow.Logger)
 	return err
 }
+
+func (context *flowPersistenceContext) DeleteRecord(path string) error {
+	if !context.writeRemote || context.flow.ReadOnly || context.flow.skipVaultWrites {
+		return fmt.Errorf("remote persistence is read-only")
+	}
+	if path == "" {
+		return fmt.Errorf("persistence record path must not be empty")
+	}
+	_, err := context.modifier.SoftDelete(path, context.flow.Logger)
+	return err
+}

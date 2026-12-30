@@ -97,7 +97,7 @@ func (cds *ConfigDataStore) Init(config *coreconfig.CoreConfig,
 		if err != nil {
 			if config.TokenCache != nil {
 				mod.EmptyCache()
-				config.TokenCache.Clear()
+				config.TokenCache.ClearIfUntracked()
 			}
 			return err
 		}

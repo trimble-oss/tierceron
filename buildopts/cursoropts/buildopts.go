@@ -2,6 +2,8 @@ package cursoropts
 
 import "log"
 
+const CursorKConfigPath = "super-secrets/Restricted/TrcshCursorK/config"
+
 type Option func(*OptionsBuilder)
 
 type OptionsBuilder struct {

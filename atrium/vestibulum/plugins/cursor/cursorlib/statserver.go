@@ -15,6 +15,7 @@ import (
 	"time"
 
 	tccore "github.com/trimble-oss/tierceron-core/v2/core"
+	"github.com/trimble-oss/tierceron-core/v2/core/coreconfig/cache"
 	certutil "github.com/trimble-oss/tierceron/pkg/core/util/cert"
 	"github.com/trimble-oss/tierceron/pkg/utils/config"
 
@@ -335,8 +336,8 @@ func restartStatsServer(port int, certBytes, keyBytes, previousCert, previousKey
 	return nil
 }
 
-func startStatsCertReloader(driverConfig *config.DriverConfig, pluginConfig map[string]any, port int) {
-	if driverConfig == nil || driverConfig.CoreConfig == nil || driverConfig.CoreConfig.TokenCache == nil {
+func startStatsCertReloader(driverConfig *config.DriverConfig, pluginConfig map[string]any, port int, tokens *cache.TokenCache, query func(string) (*string, error)) {
+	if driverConfig == nil || driverConfig.CoreConfig == nil || tokens == nil || query == nil {
 		logger.Println("Stats certificate reloader not started: Vault configuration is unavailable")
 		return
 	}
@@ -344,59 +345,78 @@ func startStatsCertReloader(driverConfig *config.DriverConfig, pluginConfig map[
 		go func() {
 			ticker := time.NewTicker(statsCertReloadInterval)
 			defer ticker.Stop()
-			var mod *helperkv.Modifier
-			var vault *sys.Vault
-			defer func() {
-				if mod != nil {
-					mod.Release()
-				}
-				if vault != nil {
-					vault.Close()
-				}
-			}()
+			reloader := &statsCertReloader{driverConfig: driverConfig, pluginConfig: pluginConfig, port: port, tokens: tokens, query: query}
+			defer reloader.close()
 			for range ticker.C {
-				if mod == nil {
-					currentTokenName := "config_token_pluginany"
-					vaultConfig := map[string]any{
-						"vaddress": pluginConfig["vaddress"],
-						"tokenptr": pluginConfig["tokenptr"],
-						"env":      driverConfig.CoreConfig.EnvBasis,
-					}
-					var err error
-					_, mod, vault, err = eUtils.InitVaultModForPlugin(vaultConfig, driverConfig.CoreConfig.TokenCache, currentTokenName, driverConfig.CoreConfig.Log)
-					if err != nil {
-						logger.Printf("Stats certificate reloader could not connect to Vault: %v", err)
-						if mod != nil {
-							mod.Release()
-						}
-						mod = nil
-						if vault != nil {
-							vault.Close()
-							vault = nil
-						}
-						continue
-					}
-					if mod == nil {
-						logger.Println("Stats certificate reloader could not connect to Vault: no modifier returned")
-						if vault != nil {
-							vault.Close()
-							vault = nil
-						}
-						continue
-					}
-				}
-				if err := reloadStatsServerCertificate(driverConfig, mod, port); err != nil {
-					logger.Printf("Stats certificate reload check failed: %v", err)
-					mod.Release()
-					mod = nil
-					if vault != nil {
-						vault.Close()
-						vault = nil
-					}
-				}
+				reloader.check()
 			}
 		}()
 	})
+}
+
+type statsCertReloader struct {
+	driverConfig *config.DriverConfig
+	pluginConfig map[string]any
+	port         int
+	tokens       *cache.TokenCache
+	query        func(string) (*string, error)
+	mod          *helperkv.Modifier
+	vault        *sys.Vault
+}
+
+func (r *statsCertReloader) close() {
+	if r.mod != nil {
+		r.mod.Release()
+		r.mod = nil
+	}
+	if r.vault != nil {
+		r.vault.Close()
+		r.vault = nil
+	}
+}
+
+func (r *statsCertReloader) check() {
+	if r.mod == nil {
+		const tokenName = "config_token_pluginany"
+		address, ok := r.pluginConfig["vaddress"].(string)
+		if !ok || address == "" {
+			logger.Println("Stats certificate reloader could not connect to Vault: missing address")
+			return
+		}
+		certToken := r.tokens.GetToken("ctoken")
+		vaultConfig := map[string]any{
+			"vaddress": address,
+			"tokenptr": certToken,
+			"env":      r.driverConfig.CoreConfig.EnvBasis,
+		}
+		vaultTokens, err := cache.NewTokenCache(tokenName, certToken, &address)
+		if err != nil {
+			logger.Printf("Stats certificate reloader could not cache Vault credentials: %v", err)
+			return
+		}
+		_, r.mod, r.vault, err = eUtils.InitVaultModForPlugin(vaultConfig, vaultTokens, tokenName, r.driverConfig.CoreConfig.Log)
+		if err != nil {
+			logger.Printf("Stats certificate reloader could not connect to Vault: %v", err)
+			r.failed(err)
+			return
+		}
+		if r.mod == nil {
+			logger.Println("Stats certificate reloader could not connect to Vault: no modifier returned")
+			r.close()
+			return
+		}
+	}
+	if err := reloadStatsServerCertificate(r.driverConfig, r.mod, r.port); err != nil {
+		logger.Printf("Stats certificate reload check failed: %v", err)
+		r.failed(err)
+	}
+}
+
+func (r *statsCertReloader) failed(err error) {
+	r.close()
+	if attempted, refreshErr := refreshCursorTokensOnForbidden(err, r.tokens, r.query); attempted && refreshErr != nil {
+		logger.Printf("Cursor could not re-request tokens from curator: %v", refreshErr)
+	}
 }
 
 func reloadStatsServerCertificate(driverConfig *config.DriverConfig, mod *helperkv.Modifier, port int) error {
@@ -494,7 +514,6 @@ func StatServerInit(trcshDriverConfig *capauth.TrcshDriverConfig, pluginConfig m
 		eUtils.LogWarningMessage(trcshDriverConfig.DriverConfig.CoreConfig, "WARNING: Unexpectedly token not available", false)
 	}
 	reloadVaultAddress := pluginConfig["vaddress"]
-	reloadTokenPtr := pluginConfig["tokenptr"]
 	trcshDriverConfig.DriverConfig, goMod, vault, err = eUtils.InitVaultModForPlugin(pluginConfig,
 		trcshDriverConfig.DriverConfig.CoreConfig.TokenCache,
 		"config_token_pluginany", trcshDriverConfig.DriverConfig.CoreConfig.Log)
@@ -563,6 +582,11 @@ func StatServerInit(trcshDriverConfig *capauth.TrcshDriverConfig, pluginConfig m
 			return err
 		}
 
+		tokens, err := newCursorTokenCache(pluginConfig)
+		if err != nil {
+			return err
+		}
+
 		// Initialize the stats.
 		InitStats()
 
@@ -575,10 +599,11 @@ func StatServerInit(trcshDriverConfig *capauth.TrcshDriverConfig, pluginConfig m
 		}
 		reloadPluginConfig := map[string]any{
 			"vaddress": reloadVaultAddress,
-			"tokenptr": reloadTokenPtr,
 			"env":      trcshDriverConfig.DriverConfig.CoreConfig.EnvBasis,
 		}
-		startStatsCertReloader(trcshDriverConfig.DriverConfig, reloadPluginConfig, trcstatsport)
+		startStatsCertReloader(trcshDriverConfig.DriverConfig, reloadPluginConfig, trcstatsport, tokens, func(field string) (*string, error) {
+			return capauth.PenseQuery(trcshDriverConfig, cursoropts.BuildOptions.GetCapCuratorPath(), field)
+		})
 	}
 	return nil
 }

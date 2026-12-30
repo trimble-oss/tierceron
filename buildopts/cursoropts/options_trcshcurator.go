@@ -80,6 +80,10 @@ func GetCursorFields() map[string]CursorFieldAttributes {
 			Description: "Read only role for specified environment.",
 			KeepSecret:  true,
 		},
+		"wickerrole": {
+			Description: "Wicker role for cursor-k.",
+			KeepSecret:  true,
+		},
 		"kubeconfig": {
 			Description: "kube config for specified environment.",
 			KeepSecret:  true,
